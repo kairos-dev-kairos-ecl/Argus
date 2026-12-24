@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,20 +118,15 @@ func TestTraceResponseShape(t *testing.T) {
 	}
 }
 
-// TestQueryResponseShape verifies QueryResultResponse serializes with rows as
-// objects (not arrays) and the correct field names.
+// TestQueryResponseShape verifies that a query's rows are sent as objects (not
+// arrays) and with the correct field names.
 func TestQueryResponseShape(t *testing.T) {
-	qr := QueryResultResponse{
-		Rows: []map[string]interface{}{
-			{"signal_id": "sig-1", "layer": 3},
-			{"signal_id": "sig-2", "layer": 7},
-		},
-		Total:           2,
-		ExecutionTimeMs: 15,
-	}
-
-	data, err := json.Marshal(qr)
-	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	writeRows(w, []json.RawMessage{
+		json.RawMessage(`{"signal_id":"sig-1","layer":3}`),
+		json.RawMessage(`{"signal_id":"sig-2","layer":7}`),
+	}, false, 15*time.Millisecond)
+	data := w.Body.Bytes()
 
 	var obj map[string]interface{}
 	require.NoError(t, json.Unmarshal(data, &obj))

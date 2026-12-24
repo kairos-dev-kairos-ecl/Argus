@@ -1,0 +1,56 @@
+<clickhouse>
+  <!-- The user behind POST /api/v1/query. ClickHouse, not Argus, is what keeps
+       that endpoint read-only, so loosen nothing here. -->
+  <profiles>
+    <argus_query>
+      <!-- 1 also refuses every change of settings, so no query can lift a limit -->
+      <readonly>1</readonly>
+      <max_execution_time>10</max_execution_time>
+      <!-- An error that quotes a value costs about 9 times its size, outside of
+           these limits. They bound the longest string to about 120 MB, so that
+           the worst queries that fit in here need a server with 5 GB. That also
+           takes config.d/argus.xml and the MALLOC_CONF it mentions. Below 200 MB,
+           SELECT * FROM signals ORDER BY timestamp no longer works. The limit for
+           the user is that of the 3 queries that Argus runs at once. -->
+      <max_memory_usage>200000000</max_memory_usage>
+      <max_memory_usage_for_user>600000000</max_memory_usage_for_user>
+      <!-- The query log would keep each error text in memory too -->
+      <log_queries>0</log_queries>
+      <max_result_rows>10000</max_result_rows>
+      <max_result_bytes>33000000</max_result_bytes>
+      <result_overflow_mode>throw</result_overflow_mode>
+      <!-- ClickHouse checks the time only between blocks of rows, so a costly
+           function can run on long after Argus gave up. These bound how much of
+           that adds up. One user of Argus takes up at most 2 of the 4. -->
+      <max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>
+      <!-- Each thread reads the 276 columns of signals into buffers of its own. With
+           2, SELECT * FROM signals can go over max_memory_usage. -->
+      <max_threads>1</max_threads>
+      <max_block_size>8192</max_block_size>
+      <!-- How Argus wants the JSON that it asks for -->
+      <date_time_output_format>iso</date_time_output_format>
+      <!-- Browsers read numbers as floating point. That would round decimals, and
+           it does round integers above 2^53, but as strings all counts would be
+           too. -->
+      <output_format_json_quote_decimals>1</output_format_json_quote_decimals>
+      <output_format_json_quote_64bit_integers>0</output_format_json_quote_64bit_integers>
+      <output_format_json_validate_utf8>1</output_format_json_validate_utf8>
+    </argus_query>
+  </profiles>
+
+  <users>
+    <argus_query>
+      <!-- The SHA-256 of the password, in hex. A plain password would fail
+           open: ClickHouse takes an unset variable as an empty password. -->
+      <password_sha256_hex from_env="ARGUS_QUERY_PASSWORD_SHA256"/>
+      <networks>
+        <ip>::/0</ip>
+      </networks>
+      <profile>argus_query</profile>
+      <quota>default</quota>
+      <grants>
+        <query>GRANT SELECT ON default.signals</query>
+      </grants>
+    </argus_query>
+  </users>
+</clickhouse>

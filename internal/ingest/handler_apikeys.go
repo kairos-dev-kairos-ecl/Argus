@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/argusxdr/argus/internal/auth"
-	"github.com/google/uuid"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
@@ -22,8 +22,8 @@ type createAPIKeyRequest struct {
 
 type createAPIKeyResponse struct {
 	ID        uuid.UUID `json:"id"`
-	Key       string    `json:"key"`       // full key value (shown only here)
-	Prefix    string    `json:"prefix"`    // first 12 chars for display
+	Key       string    `json:"key"`    // full key value (shown only here)
+	Prefix    string    `json:"prefix"` // first 12 chars for display
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -31,7 +31,7 @@ type createAPIKeyResponse struct {
 type listAPIKeysResponse struct {
 	ID         uuid.UUID  `json:"id"`
 	Name       string     `json:"name"`
-	Prefix     string     `json:"prefix"`       // first 12 chars
+	Prefix     string     `json:"prefix"` // first 12 chars
 	Scopes     []string   `json:"scopes"`
 	LastUsedAt *time.Time `json:"last_used_at"`
 	ExpiresAt  *time.Time `json:"expires_at"`
@@ -101,8 +101,7 @@ func (h *QueryHandler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := h.authService.APIKeyStore.Create(r.Context(), apiKey); err != nil {
-		h.log.Error("failed to create api key", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to create api key", err)
 		return
 	}
 
@@ -149,8 +148,7 @@ func (h *QueryHandler) handleListAPIKeys(w http.ResponseWriter, r *http.Request)
 
 	keys, err := h.authService.APIKeyStore.ListByUser(r.Context(), targetUserID)
 	if err != nil {
-		h.log.Error("failed to list api keys", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to list api keys", err)
 		return
 	}
 
@@ -202,8 +200,7 @@ func (h *QueryHandler) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request
 	// Get the key to check ownership
 	key, err := h.authService.APIKeyStore.GetByID(r.Context(), keyID)
 	if err != nil {
-		h.log.Error("failed to get api key", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to get api key", err)
 		return
 	}
 	if key == nil {
@@ -220,8 +217,7 @@ func (h *QueryHandler) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request
 
 	// Revoke
 	if err := h.authService.APIKeyStore.Revoke(r.Context(), keyID); err != nil {
-		h.log.Error("failed to revoke api key", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to revoke api key", err)
 		return
 	}
 

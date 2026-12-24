@@ -2,10 +2,12 @@ package storage
 
 import (
 	"context"
+	"io"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2/lib/column"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
 	"github.com/argusxdr/argus/internal/metrics"
@@ -168,7 +170,7 @@ func (m *mockPromRegistry) Unregister(c prometheus.Collector) bool  { return tru
 
 type mockClickHouseConn struct{}
 
-func (m *mockClickHouseConn) Contributors() []string                    { return nil }
+func (m *mockClickHouseConn) Contributors() []string                        { return nil }
 func (m *mockClickHouseConn) ServerVersion() (*driver.ServerVersion, error) { return nil, nil }
 func (m *mockClickHouseConn) Select(ctx context.Context, dest any, query string, args ...any) error {
 	return nil
@@ -186,6 +188,12 @@ func (m *mockClickHouseConn) Exec(ctx context.Context, query string, args ...any
 func (m *mockClickHouseConn) AsyncInsert(ctx context.Context, query string, wait bool, args ...any) error {
 	return nil
 }
+func (m *mockClickHouseConn) InsertFormat(ctx context.Context, format string, query string, data io.Reader) error {
+	return nil
+}
+func (m *mockClickHouseConn) QueryFormat(ctx context.Context, format string, query string, args ...any) (io.ReadCloser, error) {
+	return nil, nil
+}
 func (m *mockClickHouseConn) Ping(ctx context.Context) error { return nil }
 func (m *mockClickHouseConn) Stats() driver.Stats            { return driver.Stats{} }
 func (m *mockClickHouseConn) Close() error                   { return nil }
@@ -194,14 +202,16 @@ func (m *mockClickHouseConn) Close() error                   { return nil }
 
 type mockBatch struct{}
 
-func (m *mockBatch) Abort() error                         { return nil }
-func (m *mockBatch) Append(v ...any) error                { return nil }
-func (m *mockBatch) AppendStruct(v any) error             { return nil }
-func (m *mockBatch) Column(i int) driver.BatchColumn      { return &mockBatchColumn{} }
-func (m *mockBatch) Flush() error                         { return nil }
-func (m *mockBatch) Send() error                          { return nil }
-func (m *mockBatch) IsSent() bool                         { return false }
-func (m *mockBatch) Rows() int                            { return 0 }
+func (m *mockBatch) Close() error                    { return nil }
+func (m *mockBatch) Columns() []column.Interface     { return nil }
+func (m *mockBatch) Abort() error                    { return nil }
+func (m *mockBatch) Append(v ...any) error           { return nil }
+func (m *mockBatch) AppendStruct(v any) error        { return nil }
+func (m *mockBatch) Column(i int) driver.BatchColumn { return &mockBatchColumn{} }
+func (m *mockBatch) Flush() error                    { return nil }
+func (m *mockBatch) Send() error                     { return nil }
+func (m *mockBatch) IsSent() bool                    { return false }
+func (m *mockBatch) Rows() int                       { return 0 }
 
 // ── Mock: driver.BatchColumn ─────────────────────────────────────────────────
 
@@ -214,21 +224,22 @@ func (m *mockBatchColumn) AppendRow(v any) error { return nil }
 
 type mockRows struct{}
 
-func (m *mockRows) Next() bool                              { return false }
-func (m *mockRows) Scan(dest ...any) error                  { return nil }
-func (m *mockRows) ScanStruct(dest any) error               { return nil }
-func (m *mockRows) ColumnTypes() []driver.ColumnType        { return nil }
-func (m *mockRows) Totals(dest ...any) error                { return nil }
-func (m *mockRows) Columns() []string                       { return nil }
-func (m *mockRows) Close() error                            { return nil }
-func (m *mockRows) Err() error                              { return nil }
+func (m *mockRows) HasData() bool                    { return false }
+func (m *mockRows) Next() bool                       { return false }
+func (m *mockRows) Scan(dest ...any) error           { return nil }
+func (m *mockRows) ScanStruct(dest any) error        { return nil }
+func (m *mockRows) ColumnTypes() []driver.ColumnType { return nil }
+func (m *mockRows) Totals(dest ...any) error         { return nil }
+func (m *mockRows) Columns() []string                { return nil }
+func (m *mockRows) Close() error                     { return nil }
+func (m *mockRows) Err() error                       { return nil }
 
 // ── Mock: driver.Row ─────────────────────────────────────────────────────────
 
 type mockRow struct{}
 
-func (m *mockRow) Err() error               { return nil }
-func (m *mockRow) Scan(dest ...any) error   { return nil }
+func (m *mockRow) Err() error                { return nil }
+func (m *mockRow) Scan(dest ...any) error    { return nil }
 func (m *mockRow) ScanStruct(dest any) error { return nil }
 
 // ── Mock: driver.ColumnType ──────────────────────────────────────────────────

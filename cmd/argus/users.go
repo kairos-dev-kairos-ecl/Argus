@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"syscall"
 
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"golang.org/x/term"
 )
 
@@ -58,24 +62,8 @@ var usersCreateCmd = &cobra.Command{
 		name := args[1]
 		role, _ := cmd.Flags().GetString("role")
 
-		// Prompt for password
-		fmt.Print("Password: ")
-		password, err := term.ReadPassword(int(syscall.Stdin))
-		if err != nil {
-			return fmt.Errorf("failed to read password: %w", err)
-		}
-		fmt.Println()
-
-		// Prompt for password confirmation
-		fmt.Print("Confirm password: ")
-		passwordConfirm, err := term.ReadPassword(int(syscall.Stdin))
-		if err != nil {
-			return fmt.Errorf("failed to read password: %w", err)
-		}
-		fmt.Println()
-
-		if string(password) != string(passwordConfirm) {
-			return fmt.Errorf("passwords do not match")
+		if _, err := readNewPassword(cmd.Context(), "Password: "); err != nil {
+			return err
 		}
 
 		// Create user (in production, call API or database)
@@ -96,24 +84,8 @@ var usersResetPasswordCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		email := args[0]
 
-		// Prompt for new password
-		fmt.Print("New password: ")
-		password, err := term.ReadPassword(int(syscall.Stdin))
-		if err != nil {
-			return fmt.Errorf("failed to read password: %w", err)
-		}
-		fmt.Println()
-
-		// Prompt for password confirmation
-		fmt.Print("Confirm password: ")
-		passwordConfirm, err := term.ReadPassword(int(syscall.Stdin))
-		if err != nil {
-			return fmt.Errorf("failed to read password: %w", err)
-		}
-		fmt.Println()
-
-		if string(password) != string(passwordConfirm) {
-			return fmt.Errorf("passwords do not match")
+		if _, err := readNewPassword(cmd.Context(), "New password: "); err != nil {
+			return err
 		}
 
 		// Reset password (in production, call API or database)
@@ -122,6 +94,36 @@ var usersResetPasswordCmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+// readNewPassword asks for a password twice and returns it if it may be set.
+func readNewPassword(ctx context.Context, prompt string) (string, error) {
+	log, err := newLogger(viper.GetBool("logging.dev"))
+	if err != nil {
+		return "", fmt.Errorf("failed to create logger: %w", err)
+	}
+	breached, err := newBreachChecker(log)
+	if err != nil {
+		return "", err
+	}
+	var typed [2]string
+	for i, p := range []string{prompt, "Confirm password: "} {
+		fmt.Print(p)
+		password, err := term.ReadPassword(int(syscall.Stdin))
+		if err != nil {
+			return "", fmt.Errorf("failed to read password: %w", err)
+		}
+		fmt.Println()
+		typed[i] = string(password)
+	}
+	return typed[0], checkNewPassword(ctx, typed[0], typed[1], breached)
+}
+
+func checkNewPassword(ctx context.Context, password, confirm string, breached auth.BreachChecker) error {
+	if password != confirm {
+		return errors.New("passwords do not match")
+	}
+	return auth.ValidatePassword(ctx, password, breached)
 }
 
 func init() {

@@ -6,15 +6,20 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
-  contents: write
-  packages: write   # for GHCR Docker image push
+  contents: read
 
 jobs:
+  # Nothing below builds or publishes unless this passes
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   # ─────────────────────────────────────────────────────────────────────────────
   # Build binaries for all platforms
   # ─────────────────────────────────────────────────────────────────────────────
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    needs: ci
     runs-on: ${{ matrix.runs-on }}
     strategy:
       matrix:
@@ -44,12 +49,14 @@ jobs:
             binary: argus-windows-amd64.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
           cache: true
 
       - name: Build binary
@@ -67,7 +74,7 @@ jobs:
             ./cmd/argus
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.binary }}
           path: ${{ matrix.binary }}
@@ -79,10 +86,10 @@ jobs:
   checksums:
     name: Generate Checksums
     runs-on: ubuntu-latest
-    needs: build
+    needs: [ci, build]
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: binaries
           merge-multiple: true
@@ -95,7 +102,7 @@ jobs:
           cat checksums.txt
 
       - name: Upload checksums artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: checksums
           path: binaries/checksums.txt
@@ -107,15 +114,20 @@ jobs:
   docker:
     name: Docker Image
     runs-on: ubuntu-latest
-    needs: build
+    needs: [ci, build]
+    permissions:
+      contents: read
+      packages: write # push the image to GHCR
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -123,7 +135,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/argus
           tags: |
@@ -133,7 +145,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -153,12 +165,16 @@ jobs:
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [checksums, docker]
+    needs: [ci, checksums, docker]
+    permissions:
+      contents: write # create the GitHub release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-artifacts
           merge-multiple: true
@@ -211,7 +227,7 @@ jobs:
           NOTES
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: release/*
           draft: false

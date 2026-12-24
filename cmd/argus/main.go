@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"os"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/argusxdr/argus/cmd/argus/selector"
 	"github.com/argusxdr/argus/cmd/argus/tui"
 	"github.com/argusxdr/argus/cmd/argus/web"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -101,9 +101,7 @@ func init() {
 	viper.BindPFlag("config", rootCmd.PersistentFlags().Lookup("config"))
 
 	// Wire `argus web` to share runAPI (thin wrapper, zero logic duplication).
-	// apiCmd is defined at package scope in api.go; its RunE is set before any
-	// init() function runs, so this assignment is safe here.
-	web.Cmd.RunE = apiCmd.RunE
+	web.Cmd.RunE = runAPI
 
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(web.Cmd)

@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
-	"go.uber.org/zap"
 	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
+	"go.uber.org/zap"
 )
 
 // Processor is the interface that all pipeline stages must implement.
@@ -35,15 +36,26 @@ var ErrChainShutdown = errors.New("pipeline chain is shutdown")
 // processor to the caller's output channel. Backpressure naturally propagates: if downstream
 // processors are slow, channels fill and block upstream processing.
 //
-// The Chain is not thread-safe by design; it is meant to be created once and used for the
-// lifetime of the application. Start() must be called exactly once before Enqueue().
+// Call SetLogger before Start. Every other method may be called from any goroutine.
+//
+// A signal accepted by Enqueue is delivered on Results unless a processor drops it, the Start
+// context is cancelled, or a Shutdown deadline passes first. The last two abandon signals; the
+// worker logs how many, and Shutdown returns an error.
 type Chain struct {
 	processors []Processor
-	inputCh   chan *v1.ArgusSignal
-	outputCh  chan *v1.ArgusSignal
-	logger    *zap.Logger
-	done      chan struct{} // closed to signal shutdown
-	shutdown  bool          // tracks if Shutdown has been called
+	inputCh    chan *v1.ArgusSignal // never closed; stopping marks the end of input
+	outputCh   chan *v1.ArgusSignal // closed by the worker when it ends
+	logger     *zap.Logger
+
+	// mu makes "check shutdown, then send" in Enqueue atomic with respect to stopAccepting:
+	// once stopping is closed, nothing more can enter inputCh.
+	mu       sync.RWMutex
+	shutdown bool               // new signals are refused
+	cancel   context.CancelFunc // stops the worker without draining; nil until it is launched
+	stopping chan struct{}      // closed when shutdown becomes true
+	finished chan struct{}      // closed last by the worker
+
+	stopErr error // set by the worker if it abandoned signals; read only after finished
 }
 
 // NewChain creates a new processor chain with the given sequence of processors.
@@ -60,11 +72,11 @@ func NewChainWithBufferSize(bufferSize int, processors ...Processor) *Chain {
 	}
 	return &Chain{
 		processors: processors,
-		inputCh:   make(chan *v1.ArgusSignal, bufferSize),
-		outputCh:  make(chan *v1.ArgusSignal, bufferSize),
-		logger:    zap.L(),
-		done:      make(chan struct{}),
-		shutdown:  false,
+		inputCh:    make(chan *v1.ArgusSignal, bufferSize),
+		outputCh:   make(chan *v1.ArgusSignal, bufferSize),
+		logger:     zap.L(),
+		stopping:   make(chan struct{}),
+		finished:   make(chan struct{}),
 	}
 }
 
@@ -75,42 +87,90 @@ func (c *Chain) SetLogger(logger *zap.Logger) {
 	}
 }
 
-// Start launches the main processing goroutine.
-// This goroutine reads signals from inputCh, feeds them through each processor in order,
-// and sends results (or skipped signals) to outputCh.
-// Start must be called exactly once and should be called before Enqueue.
-// The goroutine exits when inputCh is closed or ctx is cancelled.
+// Start launches the worker goroutine, which feeds each signal through the processors in order
+// and sends the survivors to Results. Calls after the first, or after Shutdown, do nothing.
+// Cancelling ctx stops the worker promptly and abandons undelivered signals; use Shutdown to
+// stop without losing any.
 func (c *Chain) Start(ctx context.Context) {
-	go func() {
-		defer close(c.outputCh)
-		for {
-			select {
-			case sig, ok := <-c.inputCh:
-				if !ok {
-					// inputCh closed, drain and exit
-					return
-				}
-				c.processSignal(ctx, sig)
-			case <-ctx.Done():
-				// Context cancelled, exit
-				return
-			case <-c.done:
-				// Explicit shutdown signal, drain remaining signals then exit
-				for sig := range c.inputCh {
-					c.processSignal(ctx, sig)
-				}
-				return
-			}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.launch(ctx)
+}
+
+// launch starts the worker unless it was started before. The caller holds mu.
+func (c *Chain) launch(ctx context.Context) {
+	if c.cancel != nil {
+		return
+	}
+	ctx, c.cancel = context.WithCancel(ctx)
+	go c.run(ctx, c.cancel)
+}
+
+// run is the worker. It ends when the input is finished and drained, or when ctx ends.
+func (c *Chain) run(ctx context.Context, cancel context.CancelFunc) {
+	defer close(c.finished)
+	defer close(c.outputCh)
+	defer cancel()
+
+	abandoned := 0
+	for {
+		sig, ok := c.next(ctx)
+		if !ok {
+			break
 		}
-	}()
+		if !c.processSignal(ctx, sig) {
+			abandoned++
+		}
+	}
+
+	// After a cancelled ctx, signals may still be queued and Enqueue may still be accepting.
+	c.stopAccepting()
+	abandoned += len(c.inputCh)
+	if abandoned > 0 {
+		c.stopErr = fmt.Errorf("pipeline stopped with %d accepted signals undelivered: %w", abandoned, ctx.Err())
+		c.logger.Warn("pipeline stopped before delivering all accepted signals",
+			zap.Int("abandoned", abandoned),
+		)
+	}
+}
+
+// next returns the next queued signal, or false when the worker should end.
+func (c *Chain) next(ctx context.Context) (*v1.ArgusSignal, bool) {
+	if ctx.Err() != nil {
+		return nil, false // checked first: select picks at random when input is ready too
+	}
+	select {
+	case sig, ok := <-c.inputCh:
+		return sig, ok
+	case <-ctx.Done():
+		return nil, false
+	case <-c.stopping:
+		select {
+		case sig, ok := <-c.inputCh:
+			return sig, ok
+		default:
+			return nil, false
+		}
+	}
+}
+
+// stopAccepting makes Enqueue refuse new signals from now on.
+func (c *Chain) stopAccepting() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.shutdown {
+		c.shutdown = true
+		close(c.stopping)
+	}
 }
 
 // processSignal feeds a single signal through the entire processor chain.
-// If any processor returns an error or filters the signal, it is logged and not forwarded.
-// If the signal makes it through all processors, it is sent to outputCh.
-func (c *Chain) processSignal(ctx context.Context, sig *v1.ArgusSignal) {
+// If any processor returns an error or filters the signal, it is not forwarded.
+// Otherwise it is sent to outputCh, waiting for room if necessary.
+// Returns false if the signal was abandoned because ctx ended.
+func (c *Chain) processSignal(ctx context.Context, sig *v1.ArgusSignal) bool {
 	if sig == nil {
-		return // Skip nil signals
+		return true // Skip nil signals
 	}
 
 	current := sig
@@ -118,42 +178,47 @@ func (c *Chain) processSignal(ctx context.Context, sig *v1.ArgusSignal) {
 
 	// Feed through each processor in order
 	for _, proc := range c.processors {
-		if current == nil {
-			// Processor filtered the signal (returned nil, nil), skip rest
-			break
-		}
-
 		current, err = proc.Process(ctx, current)
 		if err != nil {
+			if ctx.Err() != nil {
+				return false // interrupted, not rejected
+			}
 			// Processor returned an error; log and skip this signal
 			c.logger.Error("processor failed",
 				zap.String("signal_id", sig.SignalId),
 				zap.String("processor", proc.Name()),
 				zap.Error(err),
 			)
-			current = nil
-			break
+			return true
+		}
+		if current == nil {
+			return true // Processor filtered the signal (returned nil, nil)
 		}
 	}
 
-	// If signal survived the chain, send it to output
-	if current != nil {
-		select {
-		case c.outputCh <- current:
-			// Successfully enqueued to output
-		case <-ctx.Done():
-			// Context cancelled while trying to send
-		case <-c.done:
-			// Shutdown in progress
-		}
+	// Try without ctx first, so a finished signal is not dropped while there is room.
+	select {
+	case c.outputCh <- current:
+		return true
+	default:
+	}
+	select {
+	case c.outputCh <- current:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
 // Enqueue attempts to add a signal to the pipeline for processing.
 // Non-blocking: returns immediately with an error if the input channel is full.
 // Returns ErrPipelineFull if the buffer is at capacity.
-// Returns ErrChainShutdown if Shutdown() has been called.
+// Returns ErrChainShutdown if Shutdown() has been called or the worker has ended.
 func (c *Chain) Enqueue(sig *v1.ArgusSignal) error {
+	// The send below never blocks, so the lock is only held briefly.
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	if c.shutdown {
 		return ErrChainShutdown
 	}
@@ -171,7 +236,7 @@ func (c *Chain) Enqueue(sig *v1.ArgusSignal) error {
 }
 
 // Results returns a read-only channel for receiving processed signals.
-// The channel is closed when Start() completes or Shutdown() is called.
+// The channel is closed when the worker ends; results buffered by then stay readable.
 func (c *Chain) Results() <-chan *v1.ArgusSignal {
 	return c.outputCh
 }
@@ -187,22 +252,31 @@ func (c *Chain) OutputDepth() int {
 	return len(c.outputCh)
 }
 
-// Shutdown gracefully closes the pipeline.
-// Signals shutdown intent, closes the input channel, and waits for pending signals to drain.
-// Subsequent calls to Enqueue will return ErrChainShutdown.
+// Shutdown refuses new signals and waits for the worker to finish the accepted ones.
+// It does not read Results: keep reading, or have room in the output buffer for what is left.
+// If the chain was never started, Shutdown runs the worker itself to drain queued signals.
+//
+// A nil return means the worker has ended and no accepted signal was abandoned.
+// If ctx ends first, Shutdown stops the worker, abandoning the rest, and returns the wrapped
+// ctx error without waiting further. Safe to call repeatedly and concurrently; the first
+// deadline to pass stops the worker for every caller.
 func (c *Chain) Shutdown(ctx context.Context) error {
-	c.shutdown = true
-	close(c.done)
-	// Close inputCh to signal no more signals will be added
-	close(c.inputCh)
+	c.stopAccepting()
+	c.Start(ctx)
 
-	// Wait for outputCh to close (indicating all signals have been processed)
-	// or ctx to expire (timeout shutdown)
 	select {
-	case <-c.outputCh:
-		// outputCh was closed by the processing goroutine
-		return nil
+	case <-c.finished:
+		return c.stopErr
 	case <-ctx.Done():
-		return fmt.Errorf("shutdown timeout: %w", ctx.Err())
 	}
+
+	select {
+	case <-c.finished: // both were ready
+		return c.stopErr
+	default:
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	c.cancel()
+	return fmt.Errorf("shutdown timeout: %w", ctx.Err())
 }

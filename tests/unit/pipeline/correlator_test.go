@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -18,45 +19,16 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// newTestRedisClient creates an in-memory Redis client for testing (if Redis is available).
-// Falls back to a mock implementation if Redis is not available.
+// newTestRedisClient returns a client of an in-memory Redis private to the
+// test, so no test can touch data on a real server.
 func newTestRedisClient(t *testing.T) *redis.Client {
-	// Try to connect to a local Redis instance (tests assume Redis is running on localhost:6379)
-	client := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	// Check connectivity
-	err := client.Ping(ctx).Err()
-	if err != nil {
-		t.Logf("Warning: Redis not available for correlation tests, using mock instead: %v", err)
-		// In a production setup, use a proper mock library or embedded Redis
-		// For now, we'll use miniredis or skip the test if Redis unavailable
-		t.Skip("Redis not available (required for correlation tests)")
-	}
-
-	return client
-}
-
-// cleanupRedis flushes the Redis database after each test
-func cleanupRedis(t *testing.T, client *redis.Client) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	err := client.FlushAll(ctx).Err()
-	if err != nil {
-		t.Logf("Warning: failed to flush Redis: %v", err)
-	}
+	return redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 }
 
 // TestCorrelationTagger_TwoSignalsSameTrace tests that two signals with the same trace_id
 // are correlated: both should get each other's signal ID in related_signals.
 func TestCorrelationTagger_TwoSignalsSameTrace(t *testing.T) {
 	client := newTestRedisClient(t)
-	defer cleanupRedis(t, client)
 	defer client.Close()
 
 	ctx := context.Background()
@@ -126,7 +98,6 @@ func TestCorrelationTagger_TwoSignalsSameTrace(t *testing.T) {
 // is returned unchanged without any correlation processing.
 func TestCorrelationTagger_SignalNoTraceId(t *testing.T) {
 	client := newTestRedisClient(t)
-	defer cleanupRedis(t, client)
 	defer client.Close()
 
 	ctx := context.Background()
@@ -164,7 +135,6 @@ func TestCorrelationTagger_SignalNoTraceId(t *testing.T) {
 // the correlation window are not correlated with each other.
 func TestCorrelationTagger_SignalsOutsideWindow(t *testing.T) {
 	client := newTestRedisClient(t)
-	defer cleanupRedis(t, client)
 	defer client.Close()
 
 	ctx := context.Background()
@@ -329,7 +299,6 @@ func TestCorrelationTagger_ProcessorInterface(t *testing.T) {
 // correlated with multiple other signals within the window
 func TestCorrelationTagger_MultipleSignalsSameTrace(t *testing.T) {
 	client := newTestRedisClient(t)
-	defer cleanupRedis(t, client)
 	defer client.Close()
 
 	ctx := context.Background()
@@ -398,7 +367,6 @@ func TestCorrelationTagger_MultipleSignalsSameTrace(t *testing.T) {
 // related_signals list
 func TestCorrelationTagger_ExcludesSelf(t *testing.T) {
 	client := newTestRedisClient(t)
-	defer cleanupRedis(t, client)
 	defer client.Close()
 
 	ctx := context.Background()

@@ -2,180 +2,196 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-// SessionManager handles session creation, rotation, and revocation
+const (
+	// DefaultSessionIdle ends a session that was not used for this long.
+	DefaultSessionIdle = 12 * time.Hour
+	// DefaultSessionLifetime ends a session this long after the login.
+	DefaultSessionLifetime = 7 * 24 * time.Hour
+
+	// maxLiveSessions is how many a user can have. One more login ends the oldest.
+	maxLiveSessions = 5
+	// refreshGrace is how long a refresh token still works after its first use.
+	refreshGrace = 10 * time.Second
+)
+
+var (
+	// ErrSessionInvalid means that there is no such session, that it ended, or
+	// that its user may not log in.
+	ErrSessionInvalid = errors.New("session invalid")
+	// ErrAuthUnavailable means that the session could not be checked. It must
+	// never be taken for access.
+	ErrAuthUnavailable = errors.New("authentication unavailable")
+)
+
+// RefreshTokenReusedError means that a refresh token was used again long after
+// its first use, so somebody may have copied it. The session has been revoked.
+// It matches ErrSessionInvalid.
+type RefreshTokenReusedError struct {
+	SessionID string
+	UserID    string
+}
+
+func (e *RefreshTokenReusedError) Error() string { return "refresh token used again, session revoked" }
+func (e *RefreshTokenReusedError) Unwrap() error { return ErrSessionInvalid }
+
+// SessionStore persists sessions. Callers go through SessionManager, which also
+// tells the SessionChecker about sessions that ended.
+type SessionStore interface {
+	// CreateSession inserts a session for authenticated, the user as read when
+	// the login was checked, and returns the user as it is now. The database
+	// sets the times of creation and last use. It returns
+	// ErrInvalidCredentials and changes nothing if the account is no longer
+	// active, or its password or its use of MFA has changed since. Otherwise it
+	// also revokes the oldest live sessions over the limit.
+	CreateSession(ctx context.Context, sess *Session, authenticated *User) (*User, error)
+	// GetSessionByID returns ErrSessionInvalid if there is none. The session may
+	// have ended: see Session.Live.
+	GetSessionByID(ctx context.Context, id string) (*Session, error)
+	// GetSessionByUserID retrieves all sessions of a user, also those that ended
+	GetSessionByUserID(ctx context.Context, userID string) ([]Session, error)
+	// TouchSession records that the session is in use
+	TouchSession(ctx context.Context, sessionID string) error
+	// RefreshSession exchanges a refresh token for the next one. The old one
+	// still works for a few seconds, with the same answer. Used later than that,
+	// it revokes the session and the error is a RefreshTokenReusedError. Any
+	// other reason to refuse is ErrSessionInvalid.
+	RefreshSession(ctx context.Context, refreshToken string) (next string, sess *Session, user *User, err error)
+	// RevokeUserSession revokes one session if it belongs to the user, and
+	// returns ErrSessionInvalid if not
+	RevokeUserSession(ctx context.Context, userID, sessionID string) error
+	// RevokeUserSessions revokes the user's sessions but the one called keep,
+	// and returns how many
+	RevokeUserSessions(ctx context.Context, userID, keep string) (int, error)
+	// RevokeSessionByToken revokes the session of a refresh token, current or
+	// used, and returns its user, or "" if there is no such session
+	RevokeSessionByToken(ctx context.Context, refreshToken string) (userID string, err error)
+}
+
+// Session represents a user session
+type Session struct {
+	ID               string
+	UserID           string
+	RefreshTokenHash string
+	UserAgent        string
+	IPAddress        string // "" if unknown; the store drops what is not an address
+	CreatedAt        int64
+	ExpiresAt        int64
+	RevokedAt        *int64
+	LastUsedAt       int64
+	IdleExpiresAt    int64 // set by the store: LastUsedAt plus the idle limit
+}
+
+// Live reports whether the session can be used. It does not look at the user.
+func (s *Session) Live(now time.Time) bool {
+	return s.RevokedAt == nil && now.Unix() < s.ExpiresAt && now.Unix() < s.IdleExpiresAt
+}
+
+// SessionManager is the way to start and end sessions. What it ends stops working
+// at once in this process, and in others when their SessionChecker looks again.
+//
+// When an account changes, change it first and revoke its sessions afterwards,
+// or do both in one transaction. In the other order a login can slip in between.
 type SessionManager struct {
-	sessionStore        SessionStore
-	refreshTokenTTL     time.Duration
-	maxConcurrentSessions int
+	store    SessionStore
+	checker  *SessionChecker
+	lifetime time.Duration
 }
 
-// NewSessionManager creates a new session manager
-func NewSessionManager(store SessionStore, ttl time.Duration) *SessionManager {
-	if ttl == 0 {
-		ttl = 7 * 24 * time.Hour
+// NewSessionManager creates a new session manager. A lifetime of 0 means
+// DefaultSessionLifetime.
+func NewSessionManager(store SessionStore, checker *SessionChecker, lifetime time.Duration) *SessionManager {
+	if lifetime == 0 {
+		lifetime = DefaultSessionLifetime
 	}
-	return &SessionManager{
-		sessionStore:        store,
-		refreshTokenTTL:     ttl,
-		maxConcurrentSessions: 5,
-	}
+	return &SessionManager{store: store, checker: checker, lifetime: lifetime}
 }
 
-// CreateSession creates a new session for a user
-func (sm *SessionManager) CreateSession(ctx context.Context, userID uuid.UUID, userAgent, ipAddress string) (refreshToken string, sessionID string, err error) {
-	// Generate refresh token
-	refreshToken = sm.GenerateRefreshToken()
-	tokenHash := sm.HashToken(refreshToken)
-
-	// Check concurrent sessions
-	existingSessions, err := sm.sessionStore.GetSessionByUserID(ctx, userID.String())
-	if err != nil {
-		return "", "", fmt.Errorf("failed to check existing sessions: %w", err)
-	}
-
-	// If at limit, revoke oldest session
-	if len(existingSessions) >= sm.maxConcurrentSessions {
-		var oldestSession Session
-		found := false
-		for _, s := range existingSessions {
-			if s.RevokedAt == nil {
-				if !found || s.CreatedAt < oldestSession.CreatedAt {
-					oldestSession = s
-					found = true
-				}
-			}
-		}
-		if found {
-			if err := sm.sessionStore.RevokeSession(ctx, oldestSession.ID); err != nil {
-				return "", "", fmt.Errorf("failed to revoke old session: %w", err)
-			}
-		}
-	}
-
-	now := time.Now()
-	sessionID = uuid.New().String()
-
-	session := &Session{
-		ID:               sessionID,
-		UserID:           userID.String(),
-		RefreshTokenHash: tokenHash,
+// CreateSession saves a session for authenticated, the user as read when every
+// factor was checked. It returns the user as it is now. It returns
+// ErrInvalidCredentials if the account has changed in a way that matters.
+func (sm *SessionManager) CreateSession(ctx context.Context, authenticated *User, userAgent, ipAddress string) (refreshToken string, sess *Session, user *User, err error) {
+	refreshToken = rand.Text()
+	sess = &Session{
+		ID:               uuid.New().String(),
+		UserID:           authenticated.ID.String(),
+		RefreshTokenHash: hashToken(refreshToken),
 		UserAgent:        userAgent,
 		IPAddress:        ipAddress,
-		CreatedAt:        now.Unix(),
-		ExpiresAt:        now.Add(sm.refreshTokenTTL).Unix(),
-		LastUsedAt:       now.Unix(),
+		ExpiresAt:        time.Now().Add(sm.lifetime).Unix(),
 	}
-
-	// Store session (this would normally persist to database)
-	// For now, we'll assume this is handled elsewhere
-	_ = session
-
-	return refreshToken, sessionID, nil
-}
-
-// RotateRefreshToken generates a new refresh token and revokes the old one
-func (sm *SessionManager) RotateRefreshToken(ctx context.Context, oldTokenHash string) (newToken string, newHash string, err error) {
-	// Verify old token exists and is not revoked
-	session, err := sm.sessionStore.GetSessionByHash(ctx, oldTokenHash)
+	user, err = sm.store.CreateSession(ctx, sess, authenticated)
 	if err != nil {
-		return "", "", fmt.Errorf("session not found: %w", err)
+		return "", nil, nil, err
 	}
-
-	if session.RevokedAt != nil {
-		return "", "", fmt.Errorf("session already revoked")
-	}
-
-	// Generate new token
-	newToken = sm.GenerateRefreshToken()
-	newHash = sm.HashToken(newToken)
-
-	// Update session with new hash and last used time
-	now := time.Now()
-	session.RefreshTokenHash = newHash
-	session.LastUsedAt = now.Unix()
-
-	// TODO: Persist updated session to database
-
-	return newToken, newHash, nil
+	sm.checker.Invalidate(sess.UserID) // the login may have ended the oldest session
+	return refreshToken, sess, user, nil
 }
 
-// RevokeSession marks a session as revoked
-func (sm *SessionManager) RevokeSession(ctx context.Context, sessionID string) error {
-	return sm.sessionStore.RevokeSession(ctx, sessionID)
+// Refresh is SessionStore.RefreshSession.
+func (sm *SessionManager) Refresh(ctx context.Context, refreshToken string) (next string, sess *Session, user *User, err error) {
+	next, sess, user, err = sm.store.RefreshSession(ctx, refreshToken)
+	var reused *RefreshTokenReusedError
+	if errors.As(err, &reused) {
+		sm.checker.Invalidate(reused.UserID)
+	}
+	return next, sess, user, err
 }
 
-// RevokeAllSessionsForUser revokes all sessions for a user
-func (sm *SessionManager) RevokeAllSessionsForUser(ctx context.Context, userID uuid.UUID) error {
-	sessions, err := sm.sessionStore.GetSessionByUserID(ctx, userID.String())
-	if err != nil {
-		return fmt.Errorf("failed to get sessions: %w", err)
-	}
-
-	for _, session := range sessions {
-		if session.RevokedAt == nil {
-			if err := sm.sessionStore.RevokeSession(ctx, session.ID); err != nil {
-				return fmt.Errorf("failed to revoke session: %w", err)
-			}
-		}
-	}
-
-	return nil
-}
-
-// RevokeTokenImmediately adds a token hash to the revocation list
-func (sm *SessionManager) RevokeTokenImmediately(ctx context.Context, tokenHash string, expiresAt time.Time) error {
-	// This would typically store the revocation in a fast cache (Redis)
-	// with expiration matching the token's expiry
-	_ = ctx
-	_ = tokenHash
-	_ = expiresAt
-	return nil
-}
-
-// IsSessionValid checks if a session is valid and not expired
-func (sm *SessionManager) IsSessionValid(session *Session) bool {
-	if session.RevokedAt != nil {
-		return false
-	}
-	if session.ExpiresAt < time.Now().Unix() {
-		return false
-	}
-	return true
-}
-
-// GetActiveSessions retrieves all non-revoked sessions for a user
-func (sm *SessionManager) GetActiveSessions(ctx context.Context, userID uuid.UUID) ([]Session, error) {
-	sessions, err := sm.sessionStore.GetSessionByUserID(ctx, userID.String())
+// List returns the live sessions of a user, oldest first.
+func (sm *SessionManager) List(ctx context.Context, userID uuid.UUID) ([]Session, error) {
+	all, err := sm.store.GetSessionByUserID(ctx, userID.String())
 	if err != nil {
 		return nil, err
 	}
-
-	var activeSessions []Session
-	now := time.Now().Unix()
-	for _, s := range sessions {
-		if s.RevokedAt == nil && s.ExpiresAt > now {
-			activeSessions = append(activeSessions, s)
+	var live []Session
+	now := time.Now()
+	for _, s := range all {
+		if s.Live(now) {
+			live = append(live, s)
 		}
 	}
-
-	return activeSessions, nil
+	return live, nil
 }
 
-// GenerateRefreshToken creates a new random refresh token
-func (sm *SessionManager) GenerateRefreshToken() string {
-	return uuid.New().String()
+// Revoke ends one session of the user. It returns ErrSessionInvalid if the user
+// has no such session.
+func (sm *SessionManager) Revoke(ctx context.Context, userID uuid.UUID, sessionID string) error {
+	err := sm.store.RevokeUserSession(ctx, userID.String(), sessionID)
+	sm.checker.Invalidate(userID.String())
+	return err
 }
 
-// HashToken creates a SHA256 hash of a token for secure storage
-func (sm *SessionManager) HashToken(token string) string {
-	hash := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(hash[:])
+// RevokeAll ends every session of the user but the one called keep, which can be
+// "", and returns how many.
+func (sm *SessionManager) RevokeAll(ctx context.Context, userID uuid.UUID, keep string) (int, error) {
+	n, err := sm.store.RevokeUserSessions(ctx, userID.String(), keep)
+	sm.checker.Invalidate(userID.String())
+	return n, err
+}
+
+// RevokeByRefreshToken ends the session of a refresh token, if there is one.
+func (sm *SessionManager) RevokeByRefreshToken(ctx context.Context, refreshToken string) error {
+	userID, err := sm.store.RevokeSessionByToken(ctx, refreshToken)
+	if userID != "" {
+		sm.checker.Invalidate(userID)
+	}
+	return err
+}
+
+// nextRefreshToken derives the token that replaces refreshToken. It takes both
+// the old token and the nonce, and the database holds only the nonce.
+func nextRefreshToken(refreshToken string, nonce []byte) string {
+	mac := hmac.New(sha256.New, []byte(refreshToken))
+	mac.Write(nonce)
+	return hex.EncodeToString(mac.Sum(nil))
 }

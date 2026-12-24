@@ -33,7 +33,7 @@ func APIKeyMiddleware(store ApiKeyStore, requiredScope string) func(http.Handler
 					return
 				}
 				// Unexpected error (e.g., store failure)
-				respondWithError(w, http.StatusInternalServerError, "authentication error")
+				respondWithError(w, http.StatusServiceUnavailable, "service unavailable")
 				return
 			}
 

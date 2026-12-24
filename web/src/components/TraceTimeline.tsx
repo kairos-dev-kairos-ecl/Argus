@@ -22,6 +22,8 @@ export const TraceTimeline: React.FC<TraceTimelineProps> = ({
   selectedSpanID,
   onSelectSpan
 }) => {
+  const { setSelectedSpan } = useTraceViewStore()
+
   if (!trace || !trace.spans || trace.spans.length === 0) {
     return <div className="p-4 text-slate-400">No spans in trace</div>
   }
@@ -164,8 +166,6 @@ export const TraceTimeline: React.FC<TraceTimelineProps> = ({
     },
     backgroundColor: 'transparent'
   }
-
-  const { setSelectedSpan } = useTraceViewStore()
 
   const handleChartClick = (params: any) => {
     if (params.componentSubType === 'scatter') {

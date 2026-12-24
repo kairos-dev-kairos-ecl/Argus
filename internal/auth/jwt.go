@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"time"
 
@@ -9,27 +10,48 @@ import (
 	"github.com/google/uuid"
 )
 
-// Claims represents JWT claims for Argus access tokens
+// Each kind of token has its own typ header and audience, so one kind can never
+// be accepted where the other is expected.
+const (
+	// TypeAccess is the typ header of an access token (RFC 9068).
+	TypeAccess = "at+jwt"
+	// TypeMFA is the typ header of a token that proves only a password.
+	TypeMFA = "argus-mfa+jwt"
+
+	// AudienceAccess is the audience of an access token.
+	AudienceAccess = "argus-api"
+	// AudienceMFA is the audience of a token that proves only a password.
+	AudienceMFA = "argus-mfa"
+)
+
+var (
+	errTokenType  = errors.New("unexpected token type")
+	errMFAPending = errors.New("unexpected mfa_pending claim")
+)
+
+// Claims represents JWT claims for Argus access and MFA tokens
 type Claims struct {
-	UserID      uuid.UUID   `json:"sub"`
-	Email       string      `json:"email"`
-	DisplayName string      `json:"name"`
-	Role        string      `json:"role"`
-	Permissions []string    `json:"permissions"`
-	TokenID     string      `json:"jti"`
-	SessionID   string      `json:"session_id"`
-	MFAPending  bool        `json:"mfa_pending,omitempty"`
+	UserID      uuid.UUID `json:"sub"`
+	Email       string    `json:"email"`
+	DisplayName string    `json:"name"`
+	Role        string    `json:"role"`
+	Permissions []string  `json:"permissions"`
+	TokenID     string    `json:"jti"`
+	SessionID   string    `json:"session_id"`
+	MFAPending  bool      `json:"mfa_pending,omitempty"`
+	// PasswordChangedAt is set in MFA tokens only: the time in microseconds at
+	// which the password that was checked had been set, or 0.
+	PasswordChangedAt int64 `json:"pwd_at,omitempty"`
 	jwt.RegisteredClaims
 }
 
 // TokenConfig holds JWT signing/verification configuration
 type TokenConfig struct {
-	PrivateKey       *rsa.PrivateKey
-	PublicKey        *rsa.PublicKey
-	AccessTokenTTL   time.Duration
-	RefreshTokenTTL  time.Duration
-	Issuer           string
-	Audience         []string
+	PrivateKey      *rsa.PrivateKey
+	PublicKey       *rsa.PublicKey
+	AccessTokenTTL  time.Duration
+	RefreshTokenTTL time.Duration
+	Issuer          string
 }
 
 // TokenManager handles JWT signing, verification, and refresh logic
@@ -51,15 +73,13 @@ func NewTokenManager(cfg TokenConfig) *TokenManager {
 	return &TokenManager{config: cfg}
 }
 
-// IssueAccessToken creates a signed JWT access token
-func (tm *TokenManager) IssueAccessToken(userID uuid.UUID, email, displayName, role string, permissions []string, sessionID ...string) (string, error) {
+// IssueAccessToken creates a signed JWT access token for a saved session
+func (tm *TokenManager) IssueAccessToken(userID uuid.UUID, email, displayName, role string, permissions []string, sessionID string) (string, error) {
+	if sessionID == "" {
+		return "", errors.New("an access token needs a session")
+	}
 	now := time.Now()
 	expiresAt := now.Add(tm.config.AccessTokenTTL)
-
-	sid := ""
-	if len(sessionID) > 0 {
-		sid = sessionID[0]
-	}
 
 	claims := Claims{
 		UserID:      userID,
@@ -68,10 +88,10 @@ func (tm *TokenManager) IssueAccessToken(userID uuid.UUID, email, displayName, r
 		Role:        role,
 		Permissions: permissions,
 		TokenID:     uuid.New().String(),
-		SessionID:   sid,
+		SessionID:   sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    tm.config.Issuer,
-			Audience:  tm.config.Audience,
+			Audience:  jwt.ClaimStrings{AudienceAccess},
 			Subject:   userID.String(),
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
@@ -79,8 +99,7 @@ func (tm *TokenManager) IssueAccessToken(userID uuid.UUID, email, displayName, r
 		},
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	return token.SignedString(tm.config.PrivateKey)
+	return tm.sign(TypeAccess, claims)
 }
 
 // IssueRefreshToken creates a refresh token (just a random string, content not important)
@@ -89,25 +108,40 @@ func (tm *TokenManager) IssueRefreshToken() string {
 	return uuid.New().String()
 }
 
-// VerifyAccessToken verifies and parses a JWT access token
-func (tm *TokenManager) VerifyAccessToken(tokenString string) (*Claims, error) {
-	claims := &Claims{}
-	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return tm.config.PublicKey, nil
-	})
+// sign signs claims with RS256 and marks the token as the given type.
+func (tm *TokenManager) sign(typ string, claims Claims) (string, error) {
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["typ"] = typ
+	return token.SignedString(tm.config.PrivateKey)
+}
 
+// verify checks the signature and every property that tells one kind of token
+// from another. It returns nil claims on any error.
+func (tm *TokenManager) verify(tokenString, typ, audience string, mfaPending bool) (*Claims, error) {
+	claims := &Claims{}
+	token, err := jwt.ParseWithClaims(tokenString, claims,
+		func(*jwt.Token) (interface{}, error) { return tm.config.PublicKey, nil },
+		jwt.WithValidMethods([]string{"RS256"}),
+		jwt.WithIssuer(tm.config.Issuer),
+		jwt.WithAudience(audience),
+		jwt.WithExpirationRequired(),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("token parsing failed: %w", err)
 	}
-
-	if !token.Valid {
-		return nil, fmt.Errorf("invalid token")
+	if got, ok := token.Header["typ"].(string); !ok || got != typ {
+		return nil, errTokenType
 	}
-
+	if claims.MFAPending != mfaPending {
+		return nil, errMFAPending
+	}
 	return claims, nil
+}
+
+// VerifyAccessToken verifies and parses a JWT access token.
+// It rejects MFA tokens, which prove only a password.
+func (tm *TokenManager) VerifyAccessToken(tokenString string) (*Claims, error) {
+	return tm.verify(tokenString, TypeAccess, AudienceAccess, false)
 }
 
 // VerifyTokenSignature verifies only the signature without checking expiry
@@ -155,52 +189,44 @@ func (tm *TokenManager) GetTokenTTL(claims *Claims) time.Duration {
 // IssueMFAToken creates a signed JWT MFA token with a 2-minute TTL and mfa_pending claim.
 // Used when a user with MFA enabled has successfully authenticated with their password,
 // but still needs to provide a valid TOTP code or backup code.
-func (tm *TokenManager) IssueMFAToken(userID uuid.UUID) (string, error) {
+func (tm *TokenManager) IssueMFAToken(user *User) (string, error) {
 	now := time.Now()
 	expiresAt := now.Add(2 * time.Minute)
 
 	claims := Claims{
-		UserID:     userID,
-		MFAPending: true,
-		TokenID:    uuid.New().String(),
+		UserID:            user.ID,
+		MFAPending:        true,
+		PasswordChangedAt: passwordVersion(user),
+		TokenID:           uuid.New().String(),
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    tm.config.Issuer,
-			Audience:  tm.config.Audience,
-			Subject:   userID.String(),
+			Audience:  jwt.ClaimStrings{AudienceMFA},
+			Subject:   user.ID.String(),
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
 			NotBefore: jwt.NewNumericDate(now),
 		},
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	return token.SignedString(tm.config.PrivateKey)
+	return tm.sign(TypeMFA, claims)
 }
 
-// VerifyMFAToken verifies an MFA token and returns the userID.
-// Returns an error if the token is invalid, expired, or does not have the mfa_pending claim.
-// Rejects normal access tokens (those without the mfa_pending claim set to true).
-func (tm *TokenManager) VerifyMFAToken(tokenString string) (uuid.UUID, error) {
-	claims := &Claims{}
-	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return tm.config.PublicKey, nil
-	})
+// VerifyMFAToken verifies an MFA token and returns its claims. It rejects access
+// tokens. The caller must also check IsForPasswordOf.
+func (tm *TokenManager) VerifyMFAToken(tokenString string) (*Claims, error) {
+	return tm.verify(tokenString, TypeMFA, AudienceMFA, true)
+}
 
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("token parsing failed: %w", err)
+// IsForPasswordOf reports whether the user still has the password that the MFA
+// token was issued for. It compares the time of the last change itself: the
+// token's issue time has whole seconds, and comes from another clock.
+func (c *Claims) IsForPasswordOf(user *User) bool {
+	return c.PasswordChangedAt == passwordVersion(user)
+}
+
+func passwordVersion(user *User) int64 {
+	if user.PasswordChangedAt == nil {
+		return 0
 	}
-
-	if !token.Valid {
-		return uuid.Nil, fmt.Errorf("invalid token")
-	}
-
-	// Verify that the mfa_pending claim is present and true
-	if !claims.MFAPending {
-		return uuid.Nil, fmt.Errorf("token does not have mfa_pending claim")
-	}
-
-	return claims.UserID, nil
+	return user.PasswordChangedAt.UnixMicro()
 }

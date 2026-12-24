@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,90 +22,124 @@ type Invite struct {
 	TokenHash  string
 	InvitedBy  uuid.UUID
 	ExpiresAt  time.Time
+	Expired    bool // by the clock of the database, which also revokes
 	AcceptedAt *time.Time
 	CreatedAt  time.Time
 }
 
 // InviteStore defines the persistence contract for invitations.
 type InviteStore interface {
+	// Create returns ErrNotAdmin if invitedBy is not an active admin.
 	Create(ctx context.Context, email, role string, invitedBy uuid.UUID, tokenHash string, expiresAt time.Time) (*Invite, error)
 	GetByTokenHash(ctx context.Context, tokenHash string) (*Invite, error)
-	MarkAccepted(ctx context.Context, id uuid.UUID) error
+	// Accept saves the user made from the invite and marks the invite accepted,
+	// or does neither if the invite no longer counts.
+	Accept(ctx context.Context, tokenHash string, user *User) error
 }
 
 // PgInviteStore is a PostgreSQL-backed InviteStore.
 type PgInviteStore struct {
-	pool *pgxpool.Pool
+	pool *limitedPool
 }
 
 // NewPgInviteStore creates a new PgInviteStore.
 func NewPgInviteStore(pool *pgxpool.Pool) *PgInviteStore {
-	return &PgInviteStore{pool: pool}
+	return &PgInviteStore{pool: limited(pool)}
 }
 
-// Create inserts a new invite row and returns the created Invite.
+const inviteColumns = `i.id, i.email, i.role, i.token_hash, i.invited_by, i.expires_at, i.expires_at <= now(),
+	i.accepted_at, i.created_at`
+
+func scanInvite(row scannable) (*Invite, error) {
+	i := &Invite{}
+	err := row.Scan(&i.ID, &i.Email, &i.Role, &i.TokenHash, &i.InvitedBy, &i.ExpiresAt, &i.Expired,
+		&i.AcceptedAt, &i.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return i, nil
+}
+
+// Create implements InviteStore.
 func (s *PgInviteStore) Create(ctx context.Context, email, role string, invitedBy uuid.UUID, tokenHash string, expiresAt time.Time) (*Invite, error) {
-	invite := &Invite{}
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO invites (email, role, token_hash, invited_by, expires_at)
-		 VALUES ($1, $2, $3, $4, $5)
-		 RETURNING id, email, role, token_hash, invited_by, expires_at, accepted_at, created_at`,
-		email, role, tokenHash, invitedBy, expiresAt,
-	).Scan(
-		&invite.ID, &invite.Email, &invite.Role, &invite.TokenHash,
-		&invite.InvitedBy, &invite.ExpiresAt, &invite.AcceptedAt, &invite.CreatedAt,
-	)
+	var invite *Invite
+	err := s.pool.InTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if err := lockAsAdmin(ctx, tx, invitedBy); err != nil {
+			return err
+		}
+		var err error
+		invite, err = scanInvite(tx.QueryRow(ctx,
+			`INSERT INTO invites AS i (email, role, token_hash, invited_by, expires_at)
+			 VALUES (lower($1), $2, $3, $4, $5)
+			 RETURNING `+inviteColumns,
+			email, role, tokenHash, invitedBy, expiresAt))
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("create invite: %w", err)
 	}
 	return invite, nil
 }
 
+// inviteByTokenHash finds an invite only while its author is an active admin, or
+// an admin who was removed could come back through one.
+const inviteByTokenHash = `SELECT ` + inviteColumns + `
+	FROM invites i JOIN users u ON u.id = i.invited_by AND u.role = 'admin' AND u.status = 'active'
+	WHERE i.token_hash = $1`
+
 // GetByTokenHash looks up an invite by the SHA-256 hash of the raw token.
 func (s *PgInviteStore) GetByTokenHash(ctx context.Context, tokenHash string) (*Invite, error) {
-	invite := &Invite{}
-	err := s.pool.QueryRow(ctx,
-		`SELECT id, email, role, token_hash, invited_by, expires_at, accepted_at, created_at
-		 FROM invites WHERE token_hash = $1`,
-		tokenHash,
-	).Scan(
-		&invite.ID, &invite.Email, &invite.Role, &invite.TokenHash,
-		&invite.InvitedBy, &invite.ExpiresAt, &invite.AcceptedAt, &invite.CreatedAt,
-	)
+	invite, err := scanInvite(s.pool.QueryRow(ctx, inviteByTokenHash, tokenHash))
 	if err != nil {
 		return nil, fmt.Errorf("get invite by token hash: %w", err)
 	}
 	return invite, nil
 }
 
-// MarkAccepted stamps accepted_at = NOW() on the given invite row.
-func (s *PgInviteStore) MarkAccepted(ctx context.Context, id uuid.UUID) error {
-	_, err := s.pool.Exec(ctx,
-		`UPDATE invites SET accepted_at = NOW() WHERE id = $1`,
-		id,
-	)
-	return err
+// Accept implements InviteStore.
+func (s *PgInviteStore) Accept(ctx context.Context, tokenHash string, user *User) error {
+	return s.pool.InTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// The author stays an admin until the end
+		if err := lockAccess(ctx, tx); err != nil {
+			return err
+		}
+		invite, err := usable(scanInvite(tx.QueryRow(ctx, inviteByTokenHash+` FOR UPDATE OF i`, tokenHash)))
+		if err != nil {
+			return err
+		}
+		if err := insertUser(ctx, tx, user); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE invites SET accepted_at = now() WHERE id = $1`, invite.ID)
+		return err
+	})
 }
 
-// PasswordHasher is a function that hashes a plain-text password.
-// Callers typically pass bcrypt.GenerateFromPassword wrapped as a closure.
-type PasswordHasher func(password string) (string, error)
-
-// InviteUserCreator is the minimal interface InviteService needs to create users.
-// Matches the signature of *UserService.CreateUser.
-type InviteUserCreator interface {
-	CreateUser(ctx context.Context, email, displayName, password, role string, createdBy *uuid.UUID) (*User, error)
+// usable returns the invite that was looked up, or an InputError if it does not
+// exist or no longer counts.
+func usable(invite *Invite, err error) (*Invite, error) {
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, &InputError{"invite not found"}
+	case err != nil:
+		return nil, err
+	case invite.AcceptedAt != nil:
+		return nil, &InputError{"invite already accepted"}
+	case invite.Expired:
+		return nil, &InputError{"invite expired"}
+	}
+	return invite, nil
 }
 
 // InviteService orchestrates invite lifecycle: generation, validation, acceptance.
 type InviteService struct {
-	store    InviteStore
-	userSvc  InviteUserCreator
+	store InviteStore
+	users *UserService
 }
 
-// NewInviteService creates an InviteService.
-func NewInviteService(store InviteStore, userSvc InviteUserCreator) *InviteService {
-	return &InviteService{store: store, userSvc: userSvc}
+// NewInviteService creates an InviteService. Only AcceptInvite needs users.
+func NewInviteService(store InviteStore, users *UserService) *InviteService {
+	return &InviteService{store: store, users: users}
 }
 
 // GenerateToken returns (rawToken, tokenHash).
@@ -127,7 +163,11 @@ func hashInviteToken(raw string) string {
 
 // CreateInvite generates a token and persists the invite for 7 days.
 // Returns the raw token (to embed in the invite URL) and the stored Invite.
+// It returns ErrNotAdmin if invitedBy is not an active admin.
 func (svc *InviteService) CreateInvite(ctx context.Context, email, role string, invitedBy uuid.UUID) (string, *Invite, error) {
+	if !ValidRole(role) {
+		return "", nil, errInvalidRole
+	}
 	raw, hash, err := GenerateToken()
 	if err != nil {
 		return "", nil, err
@@ -141,44 +181,24 @@ func (svc *InviteService) CreateInvite(ctx context.Context, email, role string, 
 }
 
 // GetByToken hashes the raw token and fetches the matching invite.
-// Returns an error if the invite does not exist, is expired, or is already accepted.
+// Returns an InputError if the invite does not exist, is expired, or is already accepted.
 func (svc *InviteService) GetByToken(ctx context.Context, rawToken string) (*Invite, error) {
-	hash := hashInviteToken(rawToken)
-	invite, err := svc.store.GetByTokenHash(ctx, hash)
-	if err != nil {
-		return nil, fmt.Errorf("invite not found")
-	}
-	if invite.AcceptedAt != nil {
-		return nil, fmt.Errorf("invite already accepted")
-	}
-	if time.Now().After(invite.ExpiresAt) {
-		return nil, fmt.Errorf("invite expired")
-	}
-	return invite, nil
+	return usable(svc.store.GetByTokenHash(ctx, hashInviteToken(rawToken)))
 }
 
-// AcceptInvite validates the token, creates the user, and marks the invite accepted.
-// The hasher function receives the plain-text password and returns (hash, error).
-func (svc *InviteService) AcceptInvite(ctx context.Context, rawToken, displayName, password string, hasher PasswordHasher) (*User, error) {
+// AcceptInvite creates the invited user and marks the invite accepted.
+func (svc *InviteService) AcceptInvite(ctx context.Context, rawToken, displayName, password string) (*User, error) {
 	invite, err := svc.GetByToken(ctx, rawToken)
 	if err != nil {
 		return nil, err
 	}
-
-	// hasher is used indirectly — UserService.CreateUser handles hashing internally.
-	// We just need to pass the plain-text password through.
-	_ = hasher
-
-	invitedBy := invite.InvitedBy
-	user, err := svc.userSvc.CreateUser(ctx, invite.Email, displayName, password, invite.Role, &invitedBy)
+	// Takes long, so it comes before the transaction, which looks again
+	user, err := svc.users.newUser(ctx, invite.Email, displayName, password, invite.Role, &invite.InvitedBy)
 	if err != nil {
 		return nil, fmt.Errorf("create invited user: %w", err)
 	}
-
-	if err := svc.store.MarkAccepted(ctx, invite.ID); err != nil {
-		// Non-fatal: user is already created; log and continue
-		return user, nil
+	if err := svc.store.Accept(ctx, invite.TokenHash, user); err != nil {
+		return nil, fmt.Errorf("accept invite: %w", err)
 	}
-
 	return user, nil
 }

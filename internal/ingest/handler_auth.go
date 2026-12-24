@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,20 +10,20 @@ import (
 
 	"github.com/argusxdr/argus/internal/auth"
 	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
 // AuthService is a convenience facade holding all auth subsystem components.
 // Injected into QueryHandler via SetAuthService.
 type AuthService struct {
-	UserSvc      *auth.UserService    // AuthenticateUser, CreateUser
-	UserStore    auth.UserStore        // ListUsers, GetUserByID
-	SessionMgr   *auth.SessionManager
-	TokenMgr     *auth.TokenManager
-	AuditLog     *auth.AuditLogger    // audit logging
-	SessionStore auth.SessionStore     // SessionStore interface for session management
-	APIKeyStore  auth.ApiKeyStore     // API key store for machine identities
+	UserSvc     *auth.UserService // AuthenticateUser, CreateUser
+	UserStore   auth.UserStore    // ListUsers, GetUserByID
+	MFA         *auth.MFAService
+	SessionMgr  *auth.SessionManager // starts and ends sessions
+	Sessions    *auth.SessionChecker // checks them; Invalidate after a change that ends some
+	TokenMgr    *auth.TokenManager
+	AuditLog    *auth.AuditLogger // audit logging
+	APIKeyStore auth.ApiKeyStore  // API key store for machine identities
 }
 
 // ---- request/response types ----
@@ -59,8 +60,7 @@ func (h *QueryHandler) handleSetupStatus(w http.ResponseWriter, r *http.Request)
 	sm := auth.NewSetupManager(h.authService.UserSvc, h.authService.UserStore)
 	needed, err := sm.IsSetupRequired(r.Context())
 	if err != nil {
-		h.log.Error("setup status check failed", zap.Error(err))
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "setup status check failed", err)
 		return
 	}
 	writeJSON(w, map[string]bool{"needs_setup": needed})
@@ -81,8 +81,7 @@ func (h *QueryHandler) handleSetup(w http.ResponseWriter, r *http.Request) {
 	sm := auth.NewSetupManager(h.authService.UserSvc, h.authService.UserStore)
 	required, err := sm.IsSetupRequired(r.Context())
 	if err != nil {
-		h.log.Error("setup check failed", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "setup check failed", err)
 		return
 	}
 	if !required {
@@ -98,26 +97,19 @@ func (h *QueryHandler) handleSetup(w http.ResponseWriter, r *http.Request) {
 		AppName:      req.AppName,
 	})
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusBadRequest)
+		h.accountError(w, "setup failed", err)
 		return
 	}
 
-	// Issue an access token so the user is logged in immediately after setup.
-	var accessToken string
-	if h.authService.TokenMgr != nil && setupResp.User != nil {
-		perms := auth.NewPermissionChecker().GetPermissionsForRole(setupResp.User.Role)
-		accessToken, err = h.authService.TokenMgr.IssueAccessToken(
-			setupResp.User.ID, setupResp.User.Email, setupResp.User.DisplayName,
-			setupResp.User.Role, perms, "",
-		)
-		if err != nil {
-			h.log.Warn("failed to issue access token after setup", zap.Error(err))
-			// Non-fatal: return setup response without token
-		}
+	// Sign the user in. If that fails, setup is still done and the API key below
+	// is shown only once, so answer without a token: the user can log in.
+	accessToken, _, err := h.startSession(w, r, setupResp.User)
+	if err != nil {
+		h.log.Warn("no session after setup", zap.Error(err))
 	}
 
 	type setupWithToken struct {
-		User        interface{}            `json:"user"`
+		User        userResponse           `json:"user"`
 		App         map[string]interface{} `json:"app"`
 		APIKey      string                 `json:"api_key"`
 		AccessToken string                 `json:"access_token,omitempty"`
@@ -127,7 +119,7 @@ func (h *QueryHandler) handleSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(setupWithToken{
-		User:        setupResp.User,
+		User:        toUserResponse(setupResp.User),
 		App:         setupResp.App,
 		APIKey:      setupResp.APIKey,
 		AccessToken: accessToken,
@@ -171,13 +163,22 @@ func (h *QueryHandler) handleInviteCreate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Accepting it would fail
+	existing, err := h.authService.UserStore.GetUserByEmail(r.Context(), req.Email)
+	if err == nil && existing != nil {
+		err = auth.ErrEmailTaken
+	}
+	if err != nil {
+		h.accountError(w, "create invite failed", err)
+		return
+	}
+
 	store := auth.NewPgInviteStore(h.pool)
 	svc := auth.NewInviteService(store, h.authService.UserSvc)
 
 	rawToken, invite, err := svc.CreateInvite(r.Context(), req.Email, req.Role, callerID)
 	if err != nil {
-		h.log.Error("create invite failed", zap.Error(err))
-		jsonError(w, "failed to create invite", http.StatusInternalServerError)
+		h.accountError(w, "create invite failed", err)
 		return
 	}
 
@@ -210,8 +211,13 @@ func (h *QueryHandler) handleInviteGet(w http.ResponseWriter, r *http.Request) {
 	svc := auth.NewInviteService(store, h.authService.UserSvc)
 
 	invite, err := svc.GetByToken(r.Context(), rawToken)
+	var input *auth.InputError
+	if errors.As(err, &input) {
+		writeJSON(w, map[string]interface{}{"valid": false, "reason": input.Reason})
+		return
+	}
 	if err != nil {
-		writeJSON(w, map[string]interface{}{"valid": false, "reason": err.Error()})
+		h.serverError(w, "get invite failed", err)
 		return
 	}
 
@@ -249,26 +255,21 @@ func (h *QueryHandler) handleInviteAccept(w http.ResponseWriter, r *http.Request
 	store := auth.NewPgInviteStore(h.pool)
 	svc := auth.NewInviteService(store, h.authService.UserSvc)
 
-	user, err := svc.AcceptInvite(r.Context(), rawToken, req.DisplayName, req.Password, nil)
+	user, err := svc.AcceptInvite(r.Context(), rawToken, req.DisplayName, req.Password)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusBadRequest)
+		h.accountError(w, "accept invite failed", err)
 		return
 	}
 
-	// Issue access token so the new user is immediately authenticated.
-	perms := auth.NewPermissionChecker().GetPermissionsForRole(user.Role)
-	accessToken, err := h.authService.TokenMgr.IssueAccessToken(
-		user.ID, user.Email, user.DisplayName, user.Role, perms, "",
-	)
+	accessToken, user, err := h.startSession(w, r, user)
 	if err != nil {
-		h.log.Error("failed to issue access token for invited user", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.sessionFailed(w, err)
 		return
 	}
 
 	writeJSON(w, map[string]interface{}{
 		"access_token": accessToken,
-		"user":         user,
+		"user":         toUserResponse(user),
 	})
 }
 
@@ -289,22 +290,20 @@ func (h *QueryHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, err := h.authService.UserSvc.AuthenticateUser(r.Context(), req.Email, req.Password, getIP(r))
+	if errors.Is(err, auth.ErrInvalidCredentials) {
+		// The reason is for the log only, or anybody could find out who has an account
+		h.log.Info("login refused", zap.Error(err))
+		jsonError(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
 	if err != nil {
-		errMsg := err.Error()
-		switch {
-		case strings.HasPrefix(errMsg, "account locked"):
-			jsonError(w, errMsg, http.StatusUnauthorized)
-		case strings.HasPrefix(errMsg, "account is"):
-			jsonError(w, errMsg, http.StatusForbidden)
-		default:
-			jsonError(w, "invalid credentials", http.StatusUnauthorized)
-		}
+		h.serverError(w, "login failed", err)
 		return
 	}
 
 	// If MFA is enabled, issue an MFA token instead of full access token
 	if user.MFAEnabled {
-		mfaToken, err := h.authService.TokenMgr.IssueMFAToken(user.ID)
+		mfaToken, err := h.authService.TokenMgr.IssueMFAToken(user)
 		if err != nil {
 			h.log.Error("failed to issue MFA token", zap.Error(err))
 			jsonError(w, "internal error", http.StatusInternalServerError)
@@ -319,58 +318,76 @@ func (h *QueryHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create session first so we can embed the session_id in the JWT
-	var sessionID string
-	refreshToken, sessionID, err := h.authService.SessionMgr.CreateSession(
-		r.Context(), user.ID, r.UserAgent(), getIP(r),
-	)
+	h.completeLogin(w, r, user)
+}
+
+// startSession saves a session for a user who has proved every factor, sets its
+// refresh cookie, and returns an access token and the user as it is now.
+// authenticated is the user as read when that was checked. The error is
+// auth.ErrInvalidCredentials if the account has changed since; no cookie is set
+// if there is an error.
+func (h *QueryHandler) startSession(w http.ResponseWriter, r *http.Request, authenticated *auth.User) (string, *auth.User, error) {
+	refreshToken, sess, user, err := h.authService.SessionMgr.CreateSession(
+		r.Context(), authenticated, r.UserAgent(), getIP(r))
 	if err != nil {
-		h.log.Warn("failed to create session", zap.Error(err))
-		// Non-fatal: continue with empty session ID
-	} else if h.authService.SessionStore != nil {
-		now := time.Now()
-		sess := &auth.Session{
-			ID:               sessionID,
-			UserID:           user.ID.String(),
-			RefreshTokenHash: h.authService.SessionMgr.HashToken(refreshToken),
-			UserAgent:        r.UserAgent(),
-			IPAddress:        getIP(r),
-			CreatedAt:        now.Unix(),
-			ExpiresAt:        now.Add(7 * 24 * time.Hour).Unix(),
-			LastUsedAt:       now.Unix(),
-		}
-		if err := h.authService.SessionStore.CreateSession(r.Context(), sess); err != nil {
-			h.log.Warn("failed to persist session", zap.Error(err))
-		}
-
-		http.SetCookie(w, &http.Cookie{
-			Name:     "refresh_token",
-			Value:    refreshToken,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   r.TLS != nil,
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   int((7 * 24 * time.Hour).Seconds()),
-		})
+		return "", nil, err
 	}
+	accessToken, err := h.issueTokens(w, r, user, sess, refreshToken)
+	return accessToken, user, err
+}
 
+// issueTokens sets the refresh cookie and returns an access token.
+func (h *QueryHandler) issueTokens(w http.ResponseWriter, r *http.Request, user *auth.User, sess *auth.Session, refreshToken string) (string, error) {
 	perms := auth.NewPermissionChecker().GetPermissionsForRole(user.Role)
 	accessToken, err := h.authService.TokenMgr.IssueAccessToken(
-		user.ID, user.Email, user.DisplayName, user.Role, perms, sessionID,
-	)
+		user.ID, user.Email, user.DisplayName, user.Role, perms, sess.ID)
 	if err != nil {
-		h.log.Error("failed to issue access token", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		return "", err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "refresh_token",
+		Value:    refreshToken,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   max(1, int(sess.ExpiresAt-time.Now().Unix())),
+	})
+	return accessToken, nil
+}
+
+// serverError answers a request that failed for no fault of the client. Only if
+// Postgres does not answer is it worth trying again, which 503 says.
+func (h *QueryHandler) serverError(w http.ResponseWriter, what string, err error) {
+	h.log.Error(what, zap.Error(err))
+	if errors.Is(err, auth.ErrAuthUnavailable) {
+		jsonError(w, "service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	jsonError(w, "internal error", http.StatusInternalServerError)
+}
 
+// sessionFailed answers a request for which startSession returned err.
+func (h *QueryHandler) sessionFailed(w http.ResponseWriter, err error) {
+	if errors.Is(err, auth.ErrInvalidCredentials) {
+		jsonError(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
+	h.serverError(w, "failed to start a session", err)
+}
+
+// completeLogin answers a user who has proved every factor with an access token
+// and a refresh cookie. See startSession for authenticated.
+func (h *QueryHandler) completeLogin(w http.ResponseWriter, r *http.Request, authenticated *auth.User) {
+	accessToken, user, err := h.startSession(w, r, authenticated)
+	if err != nil {
+		h.sessionFailed(w, err)
+		return
+	}
 	if h.authService.AuditLog != nil {
 		h.authService.AuditLog.LogLogin(r.Context(), user.ID, true, getIP(r))
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(loginResponse{
+	writeJSON(w, loginResponse{
 		AccessToken: accessToken,
 		ExpiresIn:   int((15 * time.Minute).Seconds()),
 		TokenType:   "Bearer",
@@ -389,60 +406,26 @@ func (h *QueryHandler) handleRefreshToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	oldHash := h.authService.SessionMgr.HashToken(cookie.Value)
-	sess, err := h.authService.SessionStore.GetSessionByHash(r.Context(), oldHash)
-	if err != nil || sess == nil {
+	next, sess, user, err := h.authService.SessionMgr.Refresh(r.Context(), cookie.Value)
+	if errors.Is(err, auth.ErrSessionInvalid) {
+		var reused *auth.RefreshTokenReusedError
+		if errors.As(err, &reused) {
+			h.log.Warn("old refresh token used again, session revoked",
+				zap.String("session_id", reused.SessionID), zap.String("user_id", reused.UserID))
+		}
 		jsonError(w, "invalid refresh token", http.StatusUnauthorized)
 		return
 	}
-	if sess.RevokedAt != nil || sess.ExpiresAt < time.Now().Unix() {
-		jsonError(w, "refresh token expired or revoked", http.StatusUnauthorized)
-		return
-	}
-
-	// Rotate: generate new token, update DB
-	newToken, newHash, err := h.authService.SessionMgr.RotateRefreshToken(r.Context(), oldHash)
 	if err != nil {
-		jsonError(w, "could not rotate refresh token", http.StatusInternalServerError)
+		h.serverError(w, "refresh failed", err)
 		return
 	}
-	if err := h.authService.SessionStore.UpdateSessionHash(r.Context(), sess.ID, newHash); err != nil {
-		h.log.Warn("failed to persist rotated session hash", zap.Error(err))
-	}
-
-	// Fetch user to re-issue access token
-	userID, parseErr := uuid.Parse(sess.UserID)
-	if parseErr != nil {
-		jsonError(w, "invalid session", http.StatusInternalServerError)
-		return
-	}
-	user, err := h.authService.UserStore.GetUserByID(r.Context(), userID)
-	if err != nil || user == nil {
-		jsonError(w, "user not found", http.StatusUnauthorized)
-		return
-	}
-
-	perms := auth.NewPermissionChecker().GetPermissionsForRole(user.Role)
-	accessToken, err := h.authService.TokenMgr.IssueAccessToken(
-		user.ID, user.Email, user.DisplayName, user.Role, perms, sess.ID,
-	)
+	accessToken, err := h.issueTokens(w, r, user, sess, next)
 	if err != nil {
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to issue access token", err)
 		return
 	}
-
-	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
-		Value:    newToken,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   r.TLS != nil,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int((7 * 24 * time.Hour).Seconds()),
-	})
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(loginResponse{
+	writeJSON(w, loginResponse{
 		AccessToken: accessToken,
 		ExpiresIn:   int((15 * time.Minute).Seconds()),
 		TokenType:   "Bearer",
@@ -450,23 +433,20 @@ func (h *QueryHandler) handleRefreshToken(w http.ResponseWriter, r *http.Request
 }
 
 func (h *QueryHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	// Logout is always 200 (idempotent — can't reveal whether session existed)
+	// 200 whether or not there was a session, so as not to reveal it. But if one
+	// may go on, the user has to know.
+	var failed error
 	if h.authAvailable() {
 		if cookie, err := r.Cookie("refresh_token"); err == nil && cookie.Value != "" {
-			hash := h.authService.SessionMgr.HashToken(cookie.Value)
-			if sess, err := h.authService.SessionStore.GetSessionByHash(r.Context(), hash); err == nil && sess != nil {
-				h.authService.SessionStore.RevokeSession(r.Context(), sess.ID)
-			}
+			failed = h.authService.SessionMgr.RevokeByRefreshToken(r.Context(), cookie.Value)
 		}
-		// Revoke access token if present
-		if authHeader := r.Header.Get("Authorization"); len(authHeader) > 7 {
-			tokenStr := authHeader[7:]
-			if claims, err := h.authService.TokenMgr.VerifyTokenSignature(tokenStr); err == nil {
-				expiry := time.Now().Add(15 * time.Minute) // max access token TTL
-				if claims.ExpiresAt != nil {
-					expiry = claims.ExpiresAt.Time
+		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), auth.BearerScheme+" "); ok && failed == nil {
+			// An expired token will do: it still names the session to end
+			if claims, err := h.authService.TokenMgr.VerifyTokenSignature(token); err == nil && claims.SessionID != "" {
+				err := h.authService.SessionMgr.Revoke(r.Context(), claims.UserID, claims.SessionID)
+				if err != nil && !errors.Is(err, auth.ErrSessionInvalid) {
+					failed = err
 				}
-				h.authService.SessionStore.RevokeTokenHash(r.Context(), hashTokenStr(tokenStr), expiry)
 			}
 		}
 	}
@@ -477,9 +457,11 @@ func (h *QueryHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:   "/",
 		MaxAge: -1,
 	})
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": "logged out"})
+	if failed != nil {
+		h.serverError(w, "logout failed", failed)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "logged out"})
 }
 
 // ---- helpers ----
@@ -571,10 +553,6 @@ func (h *QueryHandler) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{
 		"csrf_token": tokenValue,
 	})
-}
-
-func hashTokenStr(token string) string {
-	return auth.HashToken(token)
 }
 
 // writeJSON serialises v as JSON with 200 OK. Used by handlers that always succeed.

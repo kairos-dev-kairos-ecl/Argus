@@ -4,10 +4,8 @@ package storage_test
 
 import (
 	"context"
-	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,18 +13,7 @@ import (
 // alerts table with all expected columns, the UNIQUE fingerprint index, and that
 // the status CHECK constraint accepts all 4 valid states and rejects invalid ones.
 func TestMigration018_AlertsTableStructure(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN not set")
-	}
-
-	pool, err := pgxpool.New(context.Background(), dsn)
-	require.NoError(t, err)
-	defer pool.Close()
-
-	// Apply all migrations up to 018
-	ApplyMigrations(t, pool, "up", 18)
-	defer ApplyMigrations(t, pool, "down", 18)
+	pool, _ := migratedDB(t)
 
 	// Assert all 22 expected columns exist
 	for _, col := range []string{
@@ -48,7 +35,7 @@ func TestMigration018_AlertsTableStructure(t *testing.T) {
 
 	// Assert UNIQUE index on fingerprint
 	var indexDef string
-	err = pool.QueryRow(context.Background(),
+	err := pool.QueryRow(context.Background(),
 		`SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_alerts_fingerprint'`,
 	).Scan(&indexDef)
 	require.NoError(t, err, "idx_alerts_fingerprint index not found")

@@ -39,6 +39,10 @@ type ValidatorMetrics struct {
 
 // NewSchemaValidator creates a new SchemaValidator processor
 func NewSchemaValidator(logger *zap.Logger) (*SchemaValidator, error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
 	// Create a protovalidate validator instance
 	validator, err := protovalidate.New()
 	if err != nil {
@@ -68,7 +72,9 @@ func (sv *SchemaValidator) Process(ctx context.Context, sig *v1.ArgusSignal) (*v
 
 	// Perform validation
 	if err := sv.validate(sig); err != nil {
-		sv.metrics.validationFailures.Inc()
+		if sv.metrics.validationFailures != nil {
+			sv.metrics.validationFailures.Inc()
+		}
 		sv.logger.Error("signal validation failed",
 			zap.String("signal_id", sig.SignalId),
 			zap.Error(err),

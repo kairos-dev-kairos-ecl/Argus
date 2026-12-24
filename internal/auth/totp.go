@@ -1,12 +1,17 @@
 package auth
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
+	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/pquerna/otp"
+	"github.com/pquerna/otp/hotp"
 	"github.com/pquerna/otp/totp"
 )
 
@@ -20,10 +25,16 @@ func GenerateTOTPSecret(accountEmail, issuer string) (*otp.Key, error) {
 	return totp.Generate(opts)
 }
 
-// ValidateTOTPCode checks if a given TOTP code is valid for the provided base32-encoded secret.
-// Uses the standard 30-second time window and 6-digit codes.
-func ValidateTOTPCode(base32Secret, code string) bool {
-	return totp.Validate(code, base32Secret)
+// matchTOTPStep returns the 30-second step that code belongs to. Only the current
+// and the previous step are considered (RFC 6238 section 5.2).
+func matchTOTPStep(base32Secret, code string, now time.Time) (int64, bool) {
+	current := now.Unix() / 30
+	for _, step := range []int64{current, current - 1} {
+		if hotp.Validate(code, uint64(step), base32Secret) {
+			return step, true
+		}
+	}
+	return 0, false
 }
 
 // GenerateBackupCodes generates n unique backup codes.
@@ -58,16 +69,11 @@ func GenerateBackupCodes(n int) ([]string, error) {
 	return codes, nil
 }
 
-// HashBackupCode returns the SHA-256 hash of a backup code as a lowercase hex string.
-// Used for storing backup codes in the database without storing plaintext.
-func HashBackupCode(code string) string {
-	hash := sha256.Sum256([]byte(code))
-	return fmt.Sprintf("%x", hash)
-}
-
-// VerifyBackupCode compares a plaintext backup code against its stored hash.
-// Uses constant-time comparison to prevent timing attacks.
-func VerifyBackupCode(code, hash string) bool {
-	computed := HashBackupCode(code)
-	return subtle.ConstantTimeCompare([]byte(computed), []byte(hash)) == 1
+// hashBackupCode returns the stored form of a backup code, ignoring case and
+// spaces around it. It is keyed, because
+// all possible codes could be tried against a plain hash in minutes.
+func hashBackupCode(key []byte, userID uuid.UUID, code string) string {
+	mac := hmac.New(sha256.New, key)
+	fmt.Fprintf(mac, "backup-code:%s:%s", userID, strings.ToUpper(strings.TrimSpace(code)))
+	return hex.EncodeToString(mac.Sum(nil))
 }

@@ -15,7 +15,7 @@
  * No severity here — this is the observability pipeline view.
  * Severity lives on the Overview dashboard (XDR perspective).
  *
- * Data: POST /api/v1/query → ClickHouse, refreshes every 60 s.
+ * Data: GET /api/v1/overview, refreshes every 60 s.
  */
 
 import React, { useEffect, useState, useCallback, useMemo } from 'react'
@@ -73,20 +73,24 @@ const APP_COLORS = ['#8ff5ff', '#d575ff', '#ff51fa', '#FFB300', '#10B981', '#F97
 interface TsPoint  { t: string; v: number }
 interface KpiData  { signalsHr: number; apps: number; avgLatency: number; busyLayer: string; trend: number }
 
-// ─── Query helper ─────────────────────────────────────────────────────────────
-async function runQuery(sql: string, token: string): Promise<any[]> {
-  const r = await fetch('/api/v1/query', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
+// Response from GET /api/v1/overview
+interface Overview {
+  app_layers:    { app_id: string; layer: number; cnt: number }[]  // last 24 h
+  signal_counts: { t: string; cnt: number }[]                      // per 5 min, last 2.5 h
+  latency:       { t: string; p99: number | null }[]               // same buckets
+  kpis:          { hr: number; prev_hr: number; apps: number }
+  p99:           number | null                                     // last 1 h
+  busiest_layer: { layer: number; cnt: number } | null             // last 1 h
+}
+
+// ─── Fetch helper ─────────────────────────────────────────────────────────────
+async function fetchOverview(token: string): Promise<Overview> {
+  const r = await fetch('/api/v1/overview', {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
     credentials: 'include',
-    body: JSON.stringify({ sql }),
   })
-  if (!r.ok) throw new Error(`Query ${r.status}`)
-  const d = await r.json()
-  return d.rows ?? []
+  if (!r.ok) throw new Error(`Overview ${r.status}`)
+  return r.json()
 }
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
@@ -115,59 +119,7 @@ function useTopologyData(): TopologyData {
   const load = useCallback(async () => {
     setLoading(true); setError(null)
     try {
-      const [appLayerRows, epsRows, latRows, thruRows, kpiRows, p99Row, busyRow] = await Promise.all([
-        // Per-app, per-layer signal counts (feeds Sankey)
-        runQuery(`
-          SELECT app_id, layer, count() AS cnt
-          FROM signals
-          WHERE timestamp >= now() - INTERVAL 24 HOUR
-          GROUP BY app_id, layer
-          ORDER BY app_id, layer`, token),
-
-        // 5-min EPS buckets last 2.5 h
-        runQuery(`
-          SELECT toStartOfInterval(timestamp, INTERVAL 5 MINUTE) AS t, count() AS cnt
-          FROM signals
-          WHERE timestamp >= now() - INTERVAL 150 MINUTE
-          GROUP BY t ORDER BY t ASC`, token),
-
-        // p99 latency per 5-min
-        runQuery(`
-          SELECT toStartOfInterval(timestamp, INTERVAL 5 MINUTE) AS t,
-                 quantile(0.99)(duration_ms) AS p99
-          FROM signals
-          WHERE timestamp >= now() - INTERVAL 150 MINUTE AND duration_ms IS NOT NULL
-          GROUP BY t ORDER BY t ASC`, token),
-
-        // Throughput (signal count) per 5-min
-        runQuery(`
-          SELECT toStartOfInterval(timestamp, INTERVAL 5 MINUTE) AS t, count() AS cnt
-          FROM signals
-          WHERE timestamp >= now() - INTERVAL 150 MINUTE
-          GROUP BY t ORDER BY t ASC`, token),
-
-        // KPIs
-        runQuery(`
-          SELECT
-            countIf(timestamp >= now() - INTERVAL 1 HOUR)  AS hr,
-            countIf(timestamp >= now() - INTERVAL 2 HOUR
-                    AND timestamp < now() - INTERVAL 1 HOUR) AS prev_hr,
-            countDistinctIf(app_id, timestamp >= now() - INTERVAL 24 HOUR) AS apps
-          FROM signals`, token),
-
-        // Average p99
-        runQuery(`
-          SELECT quantile(0.99)(duration_ms) AS p99
-          FROM signals
-          WHERE timestamp >= now() - INTERVAL 1 HOUR AND duration_ms IS NOT NULL`, token),
-
-        // Busiest layer in last 1 h
-        runQuery(`
-          SELECT layer, count() AS cnt
-          FROM signals
-          WHERE timestamp >= now() - INTERVAL 1 HOUR
-          GROUP BY layer ORDER BY cnt DESC LIMIT 1`, token),
-      ])
+      const overview = await fetchOverview(token)
 
       // ── Build Sankey ────────────────────────────────────────────────────────
       //
@@ -186,7 +138,7 @@ function useTopologyData(): TopologyData {
       const appLayer   = new Map<string, Map<number, number>>()  // app → (layer → count)
       const allApps    = new Set<string>()
 
-      for (const r of appLayerRows) {
+      for (const r of overview.app_layers) {
         const app   = String(r.app_id)
         const layer = Number(r.layer)
         const cnt   = Number(r.cnt)
@@ -321,27 +273,25 @@ function useTopologyData(): TopologyData {
       })
 
       // ── Time series ─────────────────────────────────────────────────────────
-      const fmt = (row: any) => {
+      const fmt = (row: { t: string }) => {
         const d = new Date(row.t)
         return `${d.getHours().toString().padStart(2,'0')}:${d.getMinutes().toString().padStart(2,'0')}`
       }
-      setEps(epsRows.map((r: any) => ({ t: fmt(r), v: Number(r.cnt) })))
-      setLatency(latRows.map((r: any) => ({ t: fmt(r), v: Math.round(Number(r.p99)) })))
-      setThru(thruRows.map((r: any) => ({ t: fmt(r), v: Number(r.cnt) })))
+      setEps(overview.signal_counts.map(r => ({ t: fmt(r), v: Number(r.cnt) })))
+      setLatency(overview.latency.map(r => ({ t: fmt(r), v: Math.round(Number(r.p99)) })))
+      setThru(overview.signal_counts.map(r => ({ t: fmt(r), v: Number(r.cnt) })))
 
       // ── KPIs ────────────────────────────────────────────────────────────────
-      const kr  = kpiRows[0] ?? {}
-      const hr  = Number(kr.hr ?? 0)
-      const prev = Number(kr.prev_hr ?? 0)
-      const bl  = busyRow[0]
+      const { hr, prev_hr: prev, apps } = overview.kpis
+      const bl  = overview.busiest_layer
       const busyLayerName = bl
         ? (LAYER_LABELS[Number(bl.layer) - 1] ?? `L${bl.layer}`)
         : '—'
 
       setKpis({
         signalsHr:  hr,
-        apps:       Number(kr.apps ?? 0),
-        avgLatency: p99Row[0] ? Math.round(Number(p99Row[0].p99)) : 0,
+        apps:       apps,
+        avgLatency: Math.round(overview.p99 ?? 0),
         busyLayer:  busyLayerName,
         trend:      prev > 0 ? Math.round(((hr - prev) / prev) * 100) : 0,
       })

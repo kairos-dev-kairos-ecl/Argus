@@ -1,15 +1,11 @@
 package auth
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,20 +13,20 @@ import (
 
 // SetupRequest represents the first-run setup request payload
 type SetupRequest struct {
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
-	Password    string `json:"password"`
+	Email        string `json:"email"`
+	DisplayName  string `json:"display_name"`
+	Password     string `json:"password"`
 	InstanceName string `json:"instance_name"`
-	Timezone    string `json:"timezone"`
-	AppName     string `json:"app_name"`
+	Timezone     string `json:"timezone"`
+	AppName      string `json:"app_name"`
 }
 
 // SetupResponse represents the setup completion response
 type SetupResponse struct {
-	User    *User             `json:"user"`
+	User    *User                  `json:"user"`
 	App     map[string]interface{} `json:"app"`
-	APIKey  string            `json:"api_key"`
-	Message string            `json:"message"`
+	APIKey  string                 `json:"api_key"`
+	Message string                 `json:"message"`
 }
 
 // SetupManager handles first-run setup
@@ -68,26 +64,18 @@ func (sm *SetupManager) PerformSetup(ctx context.Context, req *SetupRequest) (*S
 		return nil, fmt.Errorf("failed to check setup status: %w", err)
 	}
 	if !required {
-		return nil, fmt.Errorf("setup already completed")
+		return nil, &InputError{"setup already completed"}
 	}
 
 	// Validate input
 	if err := sm.ValidateSetupRequest(req); err != nil {
-		return nil, fmt.Errorf("validation failed: %w", err)
-	}
-
-	// Check password against haveibeenpwned
-	if isBreached, err := sm.CheckPasswordBreach(req.Password); err != nil {
-		// Log but don't fail - API might be unavailable
-		fmt.Printf("warning: failed to check password breach: %v\n", err)
-	} else if isBreached {
-		return nil, fmt.Errorf("password found in known breaches")
+		return nil, err
 	}
 
 	// Create admin user
 	adminUser, err := sm.userService.CreateUser(ctx, req.Email, req.DisplayName, req.Password, RoleAdmin, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create admin user: %w", err)
+		return nil, err
 	}
 
 	// Generate API key for first app
@@ -96,112 +84,47 @@ func (sm *SetupManager) PerformSetup(ctx context.Context, req *SetupRequest) (*S
 
 	// Create first app (simplified - actual app creation would involve app store)
 	app := map[string]interface{}{
-		"id":        uuid.New().String(),
-		"name":      req.AppName,
+		"id":           uuid.New().String(),
+		"name":         req.AppName,
 		"api_key_hash": apiKeyHash,
-		"created_at": time.Now().Format(time.RFC3339),
+		"created_at":   time.Now().Format(time.RFC3339),
 	}
 
 	// Log setup completion
 	// sm.logger.Info("setup completed", zap.String("email", req.Email))
 
 	return &SetupResponse{
-		User:   adminUser,
-		App:    app,
-		APIKey: apiKey,
+		User:    adminUser,
+		App:     app,
+		APIKey:  apiKey,
 		Message: "Setup completed. Welcome to Argus XDR!",
 	}, nil
 }
 
-// ValidateSetupRequest validates the setup request
+// ValidateSetupRequest validates the setup request but for the password, which is
+// checked when the user is created.
 func (sm *SetupManager) ValidateSetupRequest(req *SetupRequest) error {
 	if req == nil {
-		return fmt.Errorf("request cannot be nil")
+		return &InputError{"request cannot be nil"}
 	}
 
 	if req.Email == "" {
-		return fmt.Errorf("email is required")
-	}
-
-	if req.Password == "" {
-		return fmt.Errorf("password is required")
-	}
-
-	if len(req.Password) < 12 {
-		return fmt.Errorf("password must be at least 12 characters")
+		return &InputError{"email is required"}
 	}
 
 	if req.DisplayName == "" {
-		return fmt.Errorf("display name is required")
+		return &InputError{"display name is required"}
 	}
 
 	if req.InstanceName == "" {
-		return fmt.Errorf("instance name is required")
+		return &InputError{"instance name is required"}
 	}
 
 	if req.AppName == "" {
-		return fmt.Errorf("app name is required")
+		return &InputError{"app name is required"}
 	}
 
 	return nil
-}
-
-// CheckPasswordBreach checks if password is in haveibeenpwned database
-// Uses k-anonymity: only sends first 5 chars of SHA-1 hash
-func (sm *SetupManager) CheckPasswordBreach(password string) (bool, error) {
-	// Calculate SHA-1 hash of password
-	sum := sha1.Sum([]byte(password))
-	hashStr := strings.ToUpper(hex.EncodeToString(sum[:]))
-	prefix := hashStr[:5]
-	suffix := hashStr[5:]
-
-	// Query haveibeenpwned API with prefix
-	url := fmt.Sprintf("https://api.pwnedpasswords.com/range/%s", prefix)
-	client := &http.Client{Timeout: 5 * time.Second}
-
-	resp, err := client.Get(url)
-	if err != nil {
-		// Network error: fail-open (log warning, but don't block setup)
-		return false, nil
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		// Server error: fail-open (log warning, but don't block setup)
-		return false, nil
-	}
-
-	// Parse response and check if full hash is in results
-	// Response format: one line per match, format is "SUFFIX:COUNT\r\n"
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-
-		// Split on first colon only
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		// Check if suffix matches
-		if parts[0] == suffix {
-			// Parse count and check if it's greater than 0
-			count, err := strconv.Atoi(parts[1])
-			if err != nil {
-				// Invalid count format, skip
-				continue
-			}
-			if count > 0 {
-				return true, nil
-			}
-		}
-	}
-
-	// No match found
-	return false, nil
 }
 
 // GenerateAPIKey creates a new API key
@@ -221,11 +144,11 @@ func SetupMiddleware(setupManager *SetupManager) func(next http.Handler) http.Ha
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Check if path is exempted
 			exemptedPaths := map[string]bool{
-				"/": true,
-				"/setup": true,
-				"/api/v1/setup": true,
+				"/":                    true,
+				"/setup":               true,
+				"/api/v1/setup":        true,
 				"/api/v1/setup/status": true,
-				"/login": true,
+				"/login":               true,
 			}
 
 			if exemptedPaths[r.URL.Path] {

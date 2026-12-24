@@ -235,9 +235,17 @@ func TestBatchSizeHistogram(t *testing.T) {
 func TestMetricsNaming(t *testing.T) {
 	reg := prometheus.NewRegistry()
 
-	_ = NewIngest(reg)
-	_ = NewStorage(reg)
-	_ = NewHTTP(reg)
+	ingest := NewIngest(reg)
+	storage := NewStorage(reg)
+	httpMetrics := NewHTTP(reg)
+
+	// Vectors only appear in Gather once a label combination has been observed
+	ingest.SignalsReceived.WithLabelValues("grpc").Inc()
+	ingest.SignalsDropped.WithLabelValues("queue_full").Inc()
+	ingest.RequestDuration.WithLabelValues("grpc", "ok").Observe(0.01)
+	storage.BatchFlushes.WithLabelValues("success").Inc()
+	httpMetrics.RequestDuration.WithLabelValues("GET", "/", "200").Observe(0.01)
+	httpMetrics.RequestsTotal.WithLabelValues("GET", "/", "200").Inc()
 
 	// Gather all metrics
 	metrics, err := reg.Gather()
@@ -246,16 +254,16 @@ func TestMetricsNaming(t *testing.T) {
 	}
 
 	expectedMetrics := map[string]bool{
-		"argus_signals_received_total":          false,
-		"argus_signals_dropped_total":           false,
-		"argus_ingest_queue_depth":              false,
-		"argus_ingest_request_duration_seconds": false,
-		"argus_storage_batch_flush_total":       false,
-		"argus_storage_batch_size":              false,
+		"argus_signals_received_total":               false,
+		"argus_signals_dropped_total":                false,
+		"argus_ingest_queue_depth":                   false,
+		"argus_ingest_request_duration_seconds":      false,
+		"argus_storage_batch_flush_total":            false,
+		"argus_storage_batch_size":                   false,
 		"argus_storage_batch_flush_duration_seconds": false,
-		"argus_storage_insert_errors_total":     false,
-		"argus_http_request_duration_seconds":   false,
-		"argus_http_requests_total":             false,
+		"argus_storage_insert_errors_total":          false,
+		"argus_http_request_duration_seconds":        false,
+		"argus_http_requests_total":                  false,
 	}
 
 	for _, mf := range metrics {

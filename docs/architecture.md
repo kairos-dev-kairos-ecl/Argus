@@ -197,7 +197,8 @@ Stores everything that isn't time-series signal data:
 | `api_keys` | API key hashes and scopes |
 | `user_backup_codes` | MFA backup codes (hashed) |
 | `audit_log` | Immutable audit trail |
-| `token_revocations` | Revoked JWT IDs (until expiry) |
+| `session_used_tokens` | Hashes of rotated refresh tokens, to notice their reuse |
+| `token_revocations` | No longer used: a token ends with its session |
 | `apps` | Registered applications |
 | `detection_rules` | YAML rule configs |
 | `alerts` | Produced alerts |
@@ -254,7 +255,9 @@ Full auth reference: `migrations/007_auth.up.sql`, `migrations/010_mfa.up.sql`, 
 
 ### JWT (RS256)
 
-Access tokens expire in 1 hour. Refresh tokens are HttpOnly cookies, rotated on each use. Rotation invalidates the previous refresh token (stored in `sessions` table).
+Access tokens expire after 15 minutes. Each belongs to a row in the `sessions` table, and counts only while that session is live and its user is active: `SessionChecker` looks it up and trusts a valid answer for 30 seconds. An ended session gets 401, a database that does not answer 503. A change made through `SessionManager` takes effect at once in the same process. A session ends after 12 hours without use, 7 days after the login, or when the user has 5 newer ones.
+
+Refresh tokens are HttpOnly cookies, rotated on each use. A used one works for 10 more seconds, and gives the current token, because browser tabs share the cookie. Used after that, it ends the session, since somebody may have copied it (`session_used_tokens`).
 
 `AuthMiddleware` validates the Bearer token on every protected route. The claims context key is `claimsKey` (defined once in `internal/auth/context.go`).
 
@@ -262,12 +265,32 @@ Access tokens expire in 1 hour. Refresh tokens are HttpOnly cookies, rotated on 
 
 Roles: `admin`, `analyst`, `viewer`. Permissions are checked at the handler level using `RequireRole(...)` middleware. The `admin` role has every permission; `analyst` has read+write for signals and traces; `viewer` is read-only.
 
+### Passwords and accounts
+
+`auth.ValidatePassword` holds the rules, and `UserService` makes no hash without it. A password set under older rules goes on working. Every refused login gets the same answer after one bcrypt comparison; the log has the reason.
+
+`POST /api/v1/auth/password` needs the current password and ends the user's other sessions. `PATCH /api/v1/users/{id}` (role, status) and `DELETE` end all of them, because the role is in the access token. The change and the end of the sessions are one transaction. `UserStore.SetAccess` is the only code that changes a role or status.
+
+The role in an access token can be out of date: a request may have been under way when its admin was removed, and another server trusts a session for up to 30 seconds. So whatever an admin does to accounts (`SetAccess`, creating a user, creating an invite) is one transaction that first takes an advisory lock and then checks that the acting user is still an active admin (403 if not). The lock also keeps two requests from removing the last admin. `SetAccessByOperator` skips the check and is for the command line only.
+
+`DELETE` sets the status `deactivated`. The email stays taken; an admin can make the user active again with `PATCH`. When an admin is demoted, suspended or removed, their open invites are revoked for good. Accepting an invite creates the user and marks the invite in one transaction.
+
+Letter case does not count in email addresses: new ones are saved in lower case, and lookups and a unique index use `lower(email)`. Migration 024 stops with instructions if two accounts differ only by case.
+
+Errors that are not the fault of the client are 503 if PostgreSQL does not answer, and otherwise 500.
+
 ### TOTP / MFA
 
-TOTP is HMAC-SHA1, 6-digit, 30-second window (RFC 6238). Backup codes are one-time use, hashed with bcrypt, stored in `user_backup_codes`. The login flow branches:
+TOTP is HMAC-SHA1, 6-digit, 30-second steps (RFC 6238). Only the current and the previous step are accepted, and each code works once. Secrets are encrypted with AES-256-GCM. The eight backup codes work once each; `user_backup_codes` holds them as HMAC-SHA256, keyed with the MFA encryption key.
+
+Enrolment: `/mfa/enroll` needs the current password and returns a secret that waits 10 minutes; `/mfa/verify` takes a code for it and returns the backup codes. Turning MFA on or off revokes the user's other sessions.
+
+Login:
 1. Credentials check → if MFA disabled, issue token
-2. If MFA enabled → return `mfa_required: true` + challenge token
-3. Client submits TOTP code → verify + issue full token
+2. If MFA enabled → return `mfa_required: true` + `mfa_token`
+3. Client submits a TOTP or backup code to `/mfa/challenge` → verify + issue full token
+
+Five wrong codes, on any of these routes, lock MFA for 15 minutes (status 429). A right password does not lift the lock.
 
 ### CSRF Protection
 
@@ -321,3 +344,13 @@ Three views controlled by `model.CurrentView ViewState`:
 | `argus_storage_batch_flush_duration_seconds` | Histogram | — | Flush latency |
 | `argus_baseline_profiles_computed_total` | Counter | — | Async baseline computations |
 | `argus_http_requests_total` | Counter | `method`, `path`, `status` | API request counts |
+
+---
+
+## Future Considerations
+
+### ClickHouse native PromQL / TimeSeries engine (2026-09-16)
+
+ClickHouse [announced](https://clickhouse.com/blog/introducing-promql) native PromQL query support and a `TimeSeries` table engine, currently in private preview for ClickHouse Cloud only. Metrics are ingested via the Prometheus remote-write protocol and PromQL is transpiled to SQL (~85% dialect coverage today, with a roadmap toward 100%).
+
+Argus currently runs two separate systems for metrics vs. signals: Prometheus (`prometheus/client_golang`) scrapes and serves operator-facing metrics (see Key Metric Definitions above), while ClickHouse 24.x stores detection signals. If this feature reaches GA for self-hosted ClickHouse (Argus is spec-locked to self-hosted, not Cloud), it could let Argus collapse both onto a single query surface — one store, one query language for operators — removing the dual-system maintenance burden. Not actionable today given the Cloud-only private preview status; revisit when self-hosted GA lands.

@@ -14,63 +14,57 @@ import (
 	"go.uber.org/zap"
 )
 
-// FakeSessionStore for testing
+// FakeSessionStore holds sessions in memory. The embedded interface is nil: what
+// the tests do not expect to be called panics.
 type FakeSessionStore struct {
+	auth.SessionStore
 	sessions map[string]*auth.Session
 }
 
 func NewFakeSessionStore() *FakeSessionStore {
-	return &FakeSessionStore{
-		sessions: make(map[string]*auth.Session),
-	}
+	return &FakeSessionStore{sessions: make(map[string]*auth.Session)}
 }
 
-func (f *FakeSessionStore) GetSessionByUserID(ctx context.Context, userID string) ([]auth.Session, error) {
+func (f *FakeSessionStore) GetSessionByUserID(_ context.Context, userID string) ([]auth.Session, error) {
 	var sessions []auth.Session
 	for _, sess := range f.sessions {
 		if sess.UserID == userID {
-			sessions = append(sessions, *sess)
+			s := *sess
+			s.IdleExpiresAt = s.ExpiresAt
+			sessions = append(sessions, s)
 		}
 	}
 	return sessions, nil
 }
 
-func (f *FakeSessionStore) GetSessionByHash(ctx context.Context, hash string) (*auth.Session, error) {
-	for _, sess := range f.sessions {
-		if sess.RefreshTokenHash == hash {
-			return sess, nil
+func (f *FakeSessionStore) RevokeUserSession(_ context.Context, userID, sessionID string) error {
+	sess, ok := f.sessions[sessionID]
+	if !ok || sess.UserID != userID {
+		return auth.ErrSessionInvalid
+	}
+	now := time.Now().Unix()
+	sess.RevokedAt = &now
+	return nil
+}
+
+func (f *FakeSessionStore) RevokeUserSessions(ctx context.Context, userID, keep string) (n int, err error) {
+	for id := range f.sessions {
+		if id != keep && f.RevokeUserSession(ctx, userID, id) == nil {
+			n++
 		}
 	}
-	return nil, nil
+	return n, nil
 }
 
-func (f *FakeSessionStore) RevokeSession(ctx context.Context, sessionID string) error {
-	if sess, ok := f.sessions[sessionID]; ok {
-		now := time.Now().Unix()
-		sess.RevokedAt = &now
-	}
-	return nil
+// manager returns a SessionManager on the store.
+func (f *FakeSessionStore) manager() *auth.SessionManager {
+	return auth.NewSessionManager(f, auth.NewSessionChecker(f, nil, 0), 0)
 }
 
-func (f *FakeSessionStore) CheckTokenRevocation(ctx context.Context, tokenHash string) (bool, error) {
-	return false, nil
-}
+// anySession accepts every session, for tests of what comes after the check.
+type anySession struct{}
 
-func (f *FakeSessionStore) CreateSession(ctx context.Context, sess *auth.Session) error {
-	f.sessions[sess.ID] = sess
-	return nil
-}
-
-func (f *FakeSessionStore) UpdateSessionHash(ctx context.Context, sessionID, newHash string) error {
-	if sess, ok := f.sessions[sessionID]; ok {
-		sess.RefreshTokenHash = newHash
-	}
-	return nil
-}
-
-func (f *FakeSessionStore) RevokeTokenHash(ctx context.Context, tokenHash string, expiresAt time.Time) error {
-	return nil
-}
+func (anySession) Check(context.Context, string, string) error { return nil }
 
 func TestSessionHandlers_ListSessions(t *testing.T) {
 	// Set up test data
@@ -104,7 +98,7 @@ func TestSessionHandlers_ListSessions(t *testing.T) {
 		log: zap.NewNop(),
 	}
 	authSvc := &AuthService{
-		SessionStore: fakeStore,
+		SessionMgr: fakeStore.manager(),
 	}
 	queryHandler.SetAuthService(authSvc)
 
@@ -192,7 +186,7 @@ func TestSessionHandlers_RevokeSession(t *testing.T) {
 				log: zap.NewNop(),
 			}
 			authSvc := &AuthService{
-				SessionStore: fakeStore,
+				SessionMgr: fakeStore.manager(),
 			}
 			queryHandler.SetAuthService(authSvc)
 
@@ -242,7 +236,7 @@ func TestSessionHandlers_RevokeOtherSessions(t *testing.T) {
 		log: zap.NewNop(),
 	}
 	authSvc := &AuthService{
-		SessionStore: fakeStore,
+		SessionMgr: fakeStore.manager(),
 	}
 	queryHandler.SetAuthService(authSvc)
 

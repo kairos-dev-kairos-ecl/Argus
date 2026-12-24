@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,17 +11,17 @@ import (
 
 // PgAPIKeyStore implements ApiKeyStore against the api_keys table.
 type PgAPIKeyStore struct {
-	db *pgxpool.Pool
+	db *limitedPool
 }
 
 // NewPgAPIKeyStore creates a new PgAPIKeyStore.
 func NewPgAPIKeyStore(db *pgxpool.Pool) *PgAPIKeyStore {
-	return &PgAPIKeyStore{db: db}
+	return &PgAPIKeyStore{db: limited(db)}
 }
 
 func (s *PgAPIKeyStore) Create(ctx context.Context, k *APIKey) error {
 	if s.db == nil {
-		return fmt.Errorf("database unavailable")
+		return ErrAuthUnavailable
 	}
 	_, err := s.db.Exec(ctx, `
         INSERT INTO api_keys (id, user_id, app_id, name, key_prefix, key_hash, scopes, created_at)
@@ -35,7 +34,7 @@ func (s *PgAPIKeyStore) Create(ctx context.Context, k *APIKey) error {
 
 func (s *PgAPIKeyStore) GetByHash(ctx context.Context, hash string) (*APIKey, error) {
 	if s.db == nil {
-		return nil, fmt.Errorf("database unavailable")
+		return nil, ErrAuthUnavailable
 	}
 	row := s.db.QueryRow(ctx, `
         SELECT id, user_id, app_id, name, key_prefix, key_hash, scopes, last_used_at, expires_at, revoked_at, created_at
@@ -46,7 +45,7 @@ func (s *PgAPIKeyStore) GetByHash(ctx context.Context, hash string) (*APIKey, er
 
 func (s *PgAPIKeyStore) GetByID(ctx context.Context, id uuid.UUID) (*APIKey, error) {
 	if s.db == nil {
-		return nil, fmt.Errorf("database unavailable")
+		return nil, ErrAuthUnavailable
 	}
 	row := s.db.QueryRow(ctx, `
         SELECT id, user_id, app_id, name, key_prefix, key_hash, scopes, last_used_at, expires_at, revoked_at, created_at
@@ -57,7 +56,7 @@ func (s *PgAPIKeyStore) GetByID(ctx context.Context, id uuid.UUID) (*APIKey, err
 
 func (s *PgAPIKeyStore) ListByUser(ctx context.Context, userID uuid.UUID) ([]*APIKey, error) {
 	if s.db == nil {
-		return nil, fmt.Errorf("database unavailable")
+		return nil, ErrAuthUnavailable
 	}
 	rows, err := s.db.Query(ctx, `
         SELECT id, user_id, app_id, name, key_prefix, key_hash, scopes, last_used_at, expires_at, revoked_at, created_at
@@ -81,7 +80,7 @@ func (s *PgAPIKeyStore) ListByUser(ctx context.Context, userID uuid.UUID) ([]*AP
 
 func (s *PgAPIKeyStore) Revoke(ctx context.Context, id uuid.UUID) error {
 	if s.db == nil {
-		return fmt.Errorf("database unavailable")
+		return ErrAuthUnavailable
 	}
 	_, err := s.db.Exec(ctx, `
         UPDATE api_keys SET revoked_at = now() WHERE id = $1

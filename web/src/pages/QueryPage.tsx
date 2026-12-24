@@ -176,6 +176,11 @@ export function QueryPage() {
               {result.total} ROWS · {result.execution_time_ms}MS
             </span>
           )}
+          {result?.truncated && (
+            <span role="status" style={{ color: 'var(--color-warning)' }}>
+              ONLY THE FIRST {result.total} ROWS ARE SHOWN. ADD A LIMIT TO CHOOSE HOW MANY.
+            </span>
+          )}
           {error && (
             <span style={{ color: error === 'RATE LIMITED' ? 'var(--color-warning)' : 'var(--color-alert)' }}>
               {error}

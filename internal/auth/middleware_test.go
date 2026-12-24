@@ -4,23 +4,19 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
-
-// TestMain sets up shared test fixtures
-func TestMain(m *testing.M) {
-	// Just run tests - fixtures are per-test
-	_ = m
-}
 
 // createTestTokenManager creates a token manager for testing
 func createTestTokenManager(t *testing.T) *TokenManager {
@@ -34,83 +30,27 @@ func createTestTokenManager(t *testing.T) *TokenManager {
 		AccessTokenTTL:  15 * time.Minute,
 		RefreshTokenTTL: 7 * 24 * time.Hour,
 		Issuer:          "argus-xdr",
-		Audience:        []string{"argus-xdr"},
 	}
 	return NewTokenManager(cfg)
 }
 
-// FakeSessionStore implements SessionStore for testing
-type FakeSessionStore struct {
-	sessions     map[string]*Session
-	revocations  map[string]bool
-}
+// sessionCheck is a SessionValidator that always answers the same.
+type sessionCheck struct{ err error }
 
-func newFakeSessionStore() *FakeSessionStore {
-	return &FakeSessionStore{
-		sessions:    make(map[string]*Session),
-		revocations: make(map[string]bool),
-	}
-}
-
-func (s *FakeSessionStore) GetSessionByUserID(ctx context.Context, userID string) ([]Session, error) {
-	var sessions []Session
-	for _, session := range s.sessions {
-		if session.UserID == userID {
-			sessions = append(sessions, *session)
-		}
-	}
-	return sessions, nil
-}
-
-func (s *FakeSessionStore) GetSessionByHash(ctx context.Context, hash string) (*Session, error) {
-	if session, ok := s.sessions[hash]; ok {
-		return session, nil
-	}
-	return nil, fmt.Errorf("session not found")
-}
-
-func (s *FakeSessionStore) RevokeSession(ctx context.Context, sessionID string) error {
-	if _, ok := s.sessions[sessionID]; ok {
-		delete(s.sessions, sessionID)
-	}
-	return nil
-}
-
-func (s *FakeSessionStore) CheckTokenRevocation(ctx context.Context, tokenHash string) (bool, error) {
-	return s.revocations[tokenHash], nil
-}
-
-func (s *FakeSessionStore) CreateSession(ctx context.Context, sess *Session) error {
-	s.sessions[sess.ID] = sess
-	return nil
-}
-
-func (s *FakeSessionStore) UpdateSessionHash(ctx context.Context, sessionID, newHash string) error {
-	if sess, ok := s.sessions[sessionID]; ok {
-		sess.RefreshTokenHash = newHash
-	}
-	return nil
-}
-
-func (s *FakeSessionStore) RevokeTokenHash(ctx context.Context, tokenHash string, expiresAt time.Time) error {
-	s.revocations[tokenHash] = true
-	return nil
-}
+func (c sessionCheck) Check(context.Context, string, string) error { return c.err }
 
 // TestRequireAuthWithValidJWT tests successful authentication with a valid JWT
 func TestRequireAuthWithValidJWT(t *testing.T) {
 	tm := createTestTokenManager(t)
-	ss := newFakeSessionStore()
-	al := &AuditLogger{} // No-op for testing
 	log := zap.NewNop()
 
 	// Create a valid JWT
 	userID := uuid.New()
-	token, err := tm.IssueAccessToken(userID, "test@example.com", "Test User", RoleAdmin, []string{PermUsersCreate})
+	token, err := tm.IssueAccessToken(userID, "test@example.com", "Test User", RoleAdmin, []string{PermUsersCreate}, "s1")
 	require.NoError(t, err, "failed to issue token")
 
 	// Create RequireAuth middleware
-	middleware := RequireAuth(tm, ss, al, log)
+	middleware := RequireAuth(tm, sessionCheck{}, log)
 	nextCalled := false
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		nextCalled = true
@@ -138,11 +78,9 @@ func TestRequireAuthWithValidJWT(t *testing.T) {
 // TestRequireAuthMissingAuthHeader tests rejection without Authorization header
 func TestRequireAuthMissingAuthHeader(t *testing.T) {
 	tm := createTestTokenManager(t)
-	ss := newFakeSessionStore()
-	al := &AuditLogger{}
 	log := zap.NewNop()
 
-	middleware := RequireAuth(tm, ss, al, log)
+	middleware := RequireAuth(tm, sessionCheck{}, log)
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("next handler should not be called")
 	})
@@ -160,11 +98,9 @@ func TestRequireAuthMissingAuthHeader(t *testing.T) {
 // TestRequireAuthTamperedJWT tests rejection of tampered JWT
 func TestRequireAuthTamperedJWT(t *testing.T) {
 	tm := createTestTokenManager(t)
-	ss := newFakeSessionStore()
-	al := &AuditLogger{}
 	log := zap.NewNop()
 
-	middleware := RequireAuth(tm, ss, al, log)
+	middleware := RequireAuth(tm, sessionCheck{}, log)
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("next handler should not be called")
 	})
@@ -180,35 +116,81 @@ func TestRequireAuthTamperedJWT(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code, "should return 401 Unauthorized")
 }
 
-// TestRequireAuthRevokedSession tests rejection of revoked session
-func TestRequireAuthRevokedSession(t *testing.T) {
+// What the check of the session says decides, however good the token is.
+func TestRequireAuth_Session(t *testing.T) {
 	tm := createTestTokenManager(t)
-	ss := newFakeSessionStore()
-	al := &AuditLogger{}
-	log := zap.NewNop()
-
-	// Create a valid JWT
-	userID := uuid.New()
-	token, err := tm.IssueAccessToken(userID, "test@example.com", "Test User", RoleAdmin, nil)
+	token, err := tm.IssueAccessToken(uuid.New(), "test@example.com", "Test User", RoleAdmin, nil, "s1")
 	require.NoError(t, err)
 
-	// Mark the token as revoked in session store
-	tokenHash := HashToken(token)
-	ss.revocations[tokenHash] = true
+	for name, tc := range map[string]struct {
+		err  error
+		want int
+	}{
+		"live":        {nil, http.StatusOK},
+		"ended":       {ErrSessionInvalid, http.StatusUnauthorized},
+		"unavailable": {fmt.Errorf("%w: secret detail", ErrAuthUnavailable), http.StatusServiceUnavailable},
+		"unexpected":  {errors.New("secret detail"), http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			handler := RequireAuth(tm, sessionCheck{tc.err}, zap.NewNop())(
+				http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+			req := httptest.NewRequest("GET", "/api/test", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			assert.Equal(t, tc.want, w.Code)
+			assert.Equal(t, tc.err == nil, called)
+			assert.NotContains(t, w.Body.String(), "detail")
+		})
+	}
+}
 
-	middleware := RequireAuth(tm, ss, al, log)
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatal("next handler should not be called for revoked token")
-	})
+// Tokens issued before sessions were checked have no session ID.
+func TestRequireAuth_TokenWithoutASession(t *testing.T) {
+	tm := createTestTokenManager(t)
+	_, err := tm.IssueAccessToken(uuid.New(), "test@example.com", "Test User", RoleAdmin, nil, "")
+	assert.Error(t, err)
+
+	now := time.Now()
+	token, err := tm.sign(TypeAccess, Claims{UserID: uuid.New(), RegisteredClaims: jwt.RegisteredClaims{
+		Issuer: "argus-xdr", Audience: jwt.ClaimStrings{AudienceAccess}, ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+	}})
+	require.NoError(t, err)
+	_, err = tm.VerifyAccessToken(token)
+	require.NoError(t, err, "or the test proves nothing")
+
+	handler := RequireAuth(tm, NewSessionChecker(nil, nil, time.Minute), zap.NewNop())(
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("next handler must not run") }))
+	req := httptest.NewRequest("GET", "/api/test", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestAuthMiddleware_NeedsACheck(t *testing.T) {
+	assert.Panics(t, func() { AuthMiddleware(MiddlewareConfig{TokenManager: createTestTokenManager(t)}) })
+}
+
+// TestAuthMiddleware_MFATokenGets401 tests that a token issued after only a
+// password cannot reach a protected handler.
+func TestAuthMiddleware_MFATokenGets401(t *testing.T) {
+	tm := createTestTokenManager(t)
+	token, err := tm.IssueMFAToken(&User{ID: uuid.New()})
+	require.NoError(t, err)
+
+	nextCalled := false
+	handler := AuthMiddleware(MiddlewareConfig{TokenManager: tm, Sessions: sessionCheck{}})(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { nextCalled = true }))
 
 	req := httptest.NewRequest("GET", "/api/test", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
-
-	handler := middleware(next)
 	handler.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusUnauthorized, w.Code, "should return 401 for revoked token")
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.False(t, nextCalled, "next handler must not run")
 }
 
 // TestClaimsFromContext tests retrieving claims from context

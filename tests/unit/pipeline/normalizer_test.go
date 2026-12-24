@@ -10,8 +10,8 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/argusxdr/argus/internal/pipeline"
 	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
+	"github.com/argusxdr/argus/internal/pipeline"
 )
 
 // TestNormalizer_ProviderNameLowercase_OpenAI tests provider name "OpenAI" → "openai"
@@ -31,11 +31,11 @@ func TestNormalizer_ProviderNameLowercase_OpenAI(t *testing.T) {
 			Environment: "test",
 			InstanceId:  "instance-1",
 		},
-		Layer:       v1.Layer_L4_TRANSFORMER,
-		Category:    "generation",
-		Severity:    v1.Severity_INFO,
-		Timestamp:   timestamppb.Now(),
-		IngestedAt:  timestamppb.Now(),
+		Layer:      v1.Layer_L4_TRANSFORMER,
+		Category:   "generation",
+		Severity:   v1.Severity_INFO,
+		Timestamp:  timestamppb.Now(),
+		IngestedAt: timestamppb.Now(),
 		Provider: &v1.Provider{
 			Name:  "OpenAI",
 			Model: "gpt-4",
@@ -67,11 +67,11 @@ func TestNormalizer_ProviderNameLowercase_Anthropic(t *testing.T) {
 			Environment: "test",
 			InstanceId:  "instance-1",
 		},
-		Layer:       v1.Layer_L5_OUTPUT_DECODING,
-		Category:    "decoding",
-		Severity:    v1.Severity_LOW,
-		Timestamp:   timestamppb.Now(),
-		IngestedAt:  timestamppb.Now(),
+		Layer:      v1.Layer_L5_OUTPUT_DECODING,
+		Category:   "decoding",
+		Severity:   v1.Severity_LOW,
+		Timestamp:  timestamppb.Now(),
+		IngestedAt: timestamppb.Now(),
 		Provider: &v1.Provider{
 			Name:  "ANTHROPIC",
 			Model: "claude-3",
@@ -119,18 +119,18 @@ func TestNormalizer_TimestampNormalizationToUTC(t *testing.T) {
 	result, err := normalizer.Process(ctx, sig)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	assert.Equal(t, expectedUTC, result.Timestamp.AsTime())
+	assert.True(t, expectedUTC.Equal(result.Timestamp.AsTime()), "want %v, got %v", expectedUTC, result.Timestamp.AsTime())
 	// Verify input is not mutated
-	assert.Equal(t, localTime, sig.Timestamp.AsTime())
+	assert.True(t, localTime.Equal(sig.Timestamp.AsTime()), "want %v, got %v", localTime, sig.Timestamp.AsTime())
 }
 
 // TestNormalizer_DataClassificationValidation tests valid data_classification values
 func TestNormalizer_DataClassificationValidation(t *testing.T) {
 	testCases := []struct {
-		name               string
-		classification     v1.DataClassification
-		shouldPass         bool
-		expectedErrorMsg   string
+		name             string
+		classification   v1.DataClassification
+		shouldPass       bool
+		expectedErrorMsg string
 	}{
 		{
 			name:           "CLASSIFICATION_UNSPECIFIED",
@@ -172,9 +172,9 @@ func TestNormalizer_DataClassificationValidation(t *testing.T) {
 			normalizer := pipeline.NewNormalizer(logger)
 
 			sig := &v1.ArgusSignal{
-				SignalId:            "test-signal-004",
-				TraceId:             "trace-004",
-				SpanId:              "span-004",
+				SignalId: "test-signal-004",
+				TraceId:  "trace-004",
+				SpanId:   "span-004",
 				Source: &v1.Source{
 					AppId:       "test-app",
 					AppVersion:  "1.0.0",
@@ -182,11 +182,11 @@ func TestNormalizer_DataClassificationValidation(t *testing.T) {
 					Environment: "test",
 					InstanceId:  "instance-1",
 				},
-				Layer:               v1.Layer_L8_AGENTS,
-				Category:            "agent-call",
-				Severity:            v1.Severity_HIGH,
-				Timestamp:           timestamppb.Now(),
-				IngestedAt:          timestamppb.Now(),
+				Layer:              v1.Layer_L8_AGENTS,
+				Category:           "agent-call",
+				Severity:           v1.Severity_HIGH,
+				Timestamp:          timestamppb.Now(),
+				IngestedAt:         timestamppb.Now(),
 				DataClassification: tc.classification,
 			}
 
@@ -207,10 +207,10 @@ func TestNormalizer_DataClassificationValidation(t *testing.T) {
 // TestNormalizer_LayerEnumValidation tests that layer enum values are validated
 func TestNormalizer_LayerEnumValidation(t *testing.T) {
 	testCases := []struct {
-		name              string
-		layer             v1.Layer
-		shouldPass        bool
-		expectedErrorMsg  string
+		name             string
+		layer            v1.Layer
+		shouldPass       bool
+		expectedErrorMsg string
 	}{
 		{
 			name:       "L1_HARDWARE",
@@ -263,16 +263,16 @@ func TestNormalizer_LayerEnumValidation(t *testing.T) {
 			shouldPass: true,
 		},
 		{
-			name:              "LAYER_UNSPECIFIED",
-			layer:             v1.Layer_LAYER_UNSPECIFIED,
-			shouldPass:        false,
-			expectedErrorMsg:  "layer must not be unspecified",
+			name:             "LAYER_UNSPECIFIED",
+			layer:            v1.Layer_LAYER_UNSPECIFIED,
+			shouldPass:       false,
+			expectedErrorMsg: "layer must not be unspecified",
 		},
 		{
-			name:              "Invalid enum value",
-			layer:             v1.Layer(99),
-			shouldPass:        false,
-			expectedErrorMsg:  "invalid layer enum value",
+			name:             "Invalid enum value",
+			layer:            v1.Layer(99),
+			shouldPass:       false,
+			expectedErrorMsg: "invalid layer enum value",
 		},
 	}
 

@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,9 +155,9 @@ func TestRedisMonitorMetricsRegistered(t *testing.T) {
 	assert.NoError(t, err, "Gather should not error")
 
 	expectedMetrics := map[string]bool{
-		"argus_redis_memory_bytes":       false,
-		"argus_redis_key_count":          false,
-		"argus_redis_trace_keys_count":   false,
+		"argus_redis_memory_bytes":     false,
+		"argus_redis_key_count":        false,
+		"argus_redis_trace_keys_count": false,
 	}
 
 	for _, mf := range metrics {
@@ -322,7 +323,7 @@ func TestRedisMonitorStopTerminatesGoroutine(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	logger := getTestLogger()
 
-	callCount := 0
+	var callCount atomic.Int64
 	mock := &mockRedisClient{
 		infoFunc: func(ctx context.Context, section ...string) *redis.StringCmd {
 			cmd := redis.NewStringCmd(ctx, nil)
@@ -330,7 +331,7 @@ func TestRedisMonitorStopTerminatesGoroutine(t *testing.T) {
 			return cmd
 		},
 		dbsizeFunc: func(ctx context.Context) *redis.IntCmd {
-			callCount++
+			callCount.Add(1)
 			cmd := redis.NewIntCmd(ctx, nil)
 			cmd.SetVal(100)
 			return cmd
@@ -349,14 +350,14 @@ func TestRedisMonitorStopTerminatesGoroutine(t *testing.T) {
 	monitor.Start(ctx)
 
 	// Let it run for a short time
-	initialCount := callCount
+	initialCount := callCount.Load()
 	time.Sleep(150 * time.Millisecond)
 
 	// Stop the monitor
 	monitor.Stop()
 
 	// Record call count after stop
-	countAfterStop := callCount
+	countAfterStop := callCount.Load()
 
 	// Give it time to try another update (shouldn't happen)
 	time.Sleep(150 * time.Millisecond)

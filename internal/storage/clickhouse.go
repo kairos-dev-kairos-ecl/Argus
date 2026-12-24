@@ -2,8 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net/url"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -120,45 +121,70 @@ type ClickHouse struct {
 // It uses the native protocol (not HTTP) for better performance.
 // The connection will have AsyncInsert enabled for batch writes.
 //
-// dsn format accepts:
-//   - Full URI: "clickhouse://[user[:password]@]host[:port]/[database]"
-//   - Raw address: "host:port"
-// Example: "clickhouse://default:@localhost:9000/default" or "localhost:9000"
+// dsn is either a URL, "clickhouse://user:password@host:9000/database?secure=true",
+// or a bare "host:port".
 func NewClickHouse(ctx context.Context, dsn string) (*ClickHouse, error) {
-	// Parse the DSN to extract host:port for the driver
-	addr := dsn
-	if strings.Contains(dsn, "://") {
-		u, err := url.Parse(dsn)
-		if err == nil && u.Host != "" {
-			addr = u.Host
-			// If port isn't in the host, use default
-			if !strings.Contains(addr, ":") {
-				addr = addr + ":9000"
-			}
-		}
+	opts, err := parseClickHouseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ClickHouse DSN: %w", err)
 	}
-
-	// Create connection with parsed address
-	conn, err := clickhouse.Open(&clickhouse.Options{
-		Addr: []string{addr},
-	})
+	conn, err := clickhouse.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to ClickHouse: %w", err)
 	}
 
 	// Verify connectivity with a ping
 	if err := conn.Ping(ctx); err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("failed to ping ClickHouse: %w", err)
 	}
 
 	// Apply the schema (idempotent)
 	if err := applySchema(ctx, conn); err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("failed to apply schema: %w", err)
 	}
 
 	return &ClickHouse{
 		conn: conn,
 	}, nil
+}
+
+// QueryRunning tells whether the server still runs a statement of QueryClient, by
+// the ID in an AbandonedError. The user of c must be allowed to see the queries of
+// others. It works on a nil c too, which cannot tell.
+func (c *ClickHouse) QueryRunning(ctx context.Context, queryID string) (bool, error) {
+	if c == nil {
+		return false, errors.New("no ClickHouse connection")
+	}
+	var n uint64
+	err := c.conn.QueryRow(ctx, `SELECT count() FROM system.processes WHERE startsWith(query_id, {id:String})`,
+		clickhouse.Named("id", queryID)).Scan(&n)
+	return n > 0, err
+}
+
+// parseClickHouseDSN reads the user, password, database and TLS settings from
+// dsn. An address without a port gets the native protocol's default.
+func parseClickHouseDSN(dsn string) (*clickhouse.Options, error) {
+	if !strings.Contains(dsn, "://") {
+		dsn = "clickhouse://" + dsn
+	}
+	opts, err := clickhouse.ParseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Protocol == clickhouse.Native {
+		port := "9000"
+		if opts.TLS != nil {
+			port = "9440"
+		}
+		for i, addr := range opts.Addr {
+			if _, _, err := net.SplitHostPort(addr); err != nil {
+				opts.Addr[i] = net.JoinHostPort(strings.Trim(addr, "[]"), port)
+			}
+		}
+	}
+	return opts, nil
 }
 
 // applySchema executes the SignalsTableDDL against the ClickHouse connection.
@@ -294,7 +320,7 @@ func (bw *BatchWriter) flushLocked() error {
 	startTime := time.Now()
 	batchSize := len(bw.buffer)
 
-	batch, err := bw.conn.PrepareBatch(bw.ctx, "INSERT INTO signals " + SignalsInsertColumns)
+	batch, err := bw.conn.PrepareBatch(bw.ctx, "INSERT INTO signals "+SignalsInsertColumns)
 	if err != nil {
 		if bw.metrics != nil && bw.metrics.InsertErrors != nil {
 			bw.metrics.InsertErrors.Inc()
@@ -324,7 +350,7 @@ func (bw *BatchWriter) flushLocked() error {
 		bw.log.Info("retrying batch send", zap.Int("buffer_size", batchSize))
 		time.Sleep(100 * time.Millisecond)
 
-		batch2, err2 := bw.conn.PrepareBatch(bw.ctx, "INSERT INTO signals " + SignalsInsertColumns)
+		batch2, err2 := bw.conn.PrepareBatch(bw.ctx, "INSERT INTO signals "+SignalsInsertColumns)
 		if err2 != nil {
 			bw.log.Error("failed to prepare retry batch", zap.Error(err2), zap.Int("buffer_size", batchSize))
 			if bw.metrics != nil && bw.metrics.InsertErrors != nil {
@@ -480,30 +506,30 @@ func signalToClickHouseRow(batch driver.Batch, sig *v1.ArgusSignal) error {
 
 	// ── L1 Hardware context ───────────────────────────────────────────────────
 	var (
-		ctxL1CpuUsagePct        *float32
-		ctxL1MemoryUsedMb       *float32
-		ctxL1MemoryTotalMb      *float32
-		ctxL1GpuUtilizationPct  *float32
-		ctxL1GpuMemoryUsedMb    *float32
-		ctxL1GpuMemoryTotalMb   *float32
-		ctxL1GpuTemperatureC    *float32
-		ctxL1GpuPowerDrawW      *float32
-		ctxL1GpuCount           *int32
-		ctxL1GpuModel           *string
-		ctxL1DiskReadMbps       *float32
-		ctxL1DiskWriteMbps      *float32
-		ctxL1NetRxMbps          *float32
-		ctxL1NetTxMbps          *float32
-		ctxL1CpuStealPct        *float32
-		ctxL1LoadAvg1m          *float32
-		ctxL1LoadAvg5m          *float32
-		ctxL1LoadAvg15m         *float32
+		ctxL1CpuUsagePct         *float32
+		ctxL1MemoryUsedMb        *float32
+		ctxL1MemoryTotalMb       *float32
+		ctxL1GpuUtilizationPct   *float32
+		ctxL1GpuMemoryUsedMb     *float32
+		ctxL1GpuMemoryTotalMb    *float32
+		ctxL1GpuTemperatureC     *float32
+		ctxL1GpuPowerDrawW       *float32
+		ctxL1GpuCount            *int32
+		ctxL1GpuModel            *string
+		ctxL1DiskReadMbps        *float32
+		ctxL1DiskWriteMbps       *float32
+		ctxL1NetRxMbps           *float32
+		ctxL1NetTxMbps           *float32
+		ctxL1CpuStealPct         *float32
+		ctxL1LoadAvg1m           *float32
+		ctxL1LoadAvg5m           *float32
+		ctxL1LoadAvg15m          *float32
 		ctxL1OpenFileDescriptors *int32
-		ctxL1ThreadCount        *int32
-		ctxL1HostID             *string
-		ctxL1InstanceType       *string
-		ctxL1ProcessCpuPct      *float32
-		ctxL1ProcessMemoryMb    *float32
+		ctxL1ThreadCount         *int32
+		ctxL1HostID              *string
+		ctxL1InstanceType        *string
+		ctxL1ProcessCpuPct       *float32
+		ctxL1ProcessMemoryMb     *float32
 	)
 	if ctx, ok := sig.Context.(*v1.ArgusSignal_ContextL1); ok && ctx.ContextL1 != nil {
 		c := ctx.ContextL1
@@ -578,28 +604,28 @@ func signalToClickHouseRow(batch driver.Batch, sig *v1.ArgusSignal) error {
 
 	// ── L3 Tokenizer context ──────────────────────────────────────────────────
 	var (
-		ctxL3InputTokens          *int32
-		ctxL3OutputTokens         *int32
-		ctxL3TotalTokens          *int32
-		ctxL3TokenizerID          *string
-		ctxL3TokenizerVersion     *string
-		ctxL3EncodingTimeMs       *float32
-		ctxL3DecodingTimeMs       *float32
-		ctxL3ContextWindowSize    *int32
+		ctxL3InputTokens           *int32
+		ctxL3OutputTokens          *int32
+		ctxL3TotalTokens           *int32
+		ctxL3TokenizerID           *string
+		ctxL3TokenizerVersion      *string
+		ctxL3EncodingTimeMs        *float32
+		ctxL3DecodingTimeMs        *float32
+		ctxL3ContextWindowSize     *int32
 		ctxL3ContextUtilizationPct *float32
-		ctxL3TruncatedTokens      *int32
-		ctxL3Truncated            *uint8
-		ctxL3ChatTemplate         *string
-		ctxL3BosToken             *string
-		ctxL3AvgTokenLength       *float32
-		ctxL3UniqueTokenCount     *int32
-		ctxL3TokenEntropy         *float32
-		ctxL3SpecialTokenCount    *int32
-		ctxL3EncodingName         *string
-		ctxL3VocabSize            *int32
-		ctxL3CompressionRatio     *float32
-		ctxL3OovRate              *float32
-		ctxL3HasSpecialTokens     *uint8
+		ctxL3TruncatedTokens       *int32
+		ctxL3Truncated             *uint8
+		ctxL3ChatTemplate          *string
+		ctxL3BosToken              *string
+		ctxL3AvgTokenLength        *float32
+		ctxL3UniqueTokenCount      *int32
+		ctxL3TokenEntropy          *float32
+		ctxL3SpecialTokenCount     *int32
+		ctxL3EncodingName          *string
+		ctxL3VocabSize             *int32
+		ctxL3CompressionRatio      *float32
+		ctxL3OovRate               *float32
+		ctxL3HasSpecialTokens      *uint8
 	)
 	if ctx, ok := sig.Context.(*v1.ArgusSignal_ContextL3); ok && ctx.ContextL3 != nil {
 		c := ctx.ContextL3
@@ -629,29 +655,29 @@ func signalToClickHouseRow(batch driver.Batch, sig *v1.ArgusSignal) error {
 
 	// ── L4 Transformer context ────────────────────────────────────────────────
 	var (
-		ctxL4KvCacheUsedMb         *float32
-		ctxL4KvCacheTotalMb        *float32
-		ctxL4KvCacheHitRate        *float32
-		ctxL4NumHeads              *int32
-		ctxL4NumLayers             *int32
-		ctxL4AttentionEntropyMean  *float32
-		ctxL4AttentionEntropyMax   *float32
-		ctxL4AttentionEntropyMin   *float32
-		ctxL4PrefillTimeMs         *float32
-		ctxL4DecodeTimeMs          *float32
-		ctxL4BatchSize             *int32
-		ctxL4SequenceLength        *int32
-		ctxL4ThroughputTokensPerSec *float32
-		ctxL4MemoryBandwidthGbps   *float32
-		ctxL4FlashAttention        *uint8
-		ctxL4PagedAttention        *uint8
-		ctxL4SpeculativeTokens     *int32
-		ctxL4SpeculationAcceptRate *float32
-		ctxL4ContextLengthUsed     *int32
-		ctxL4ActiveSequences       *int32
-		ctxL4FlopsUtilized         *float32
+		ctxL4KvCacheUsedMb           *float32
+		ctxL4KvCacheTotalMb          *float32
+		ctxL4KvCacheHitRate          *float32
+		ctxL4NumHeads                *int32
+		ctxL4NumLayers               *int32
+		ctxL4AttentionEntropyMean    *float32
+		ctxL4AttentionEntropyMax     *float32
+		ctxL4AttentionEntropyMin     *float32
+		ctxL4PrefillTimeMs           *float32
+		ctxL4DecodeTimeMs            *float32
+		ctxL4BatchSize               *int32
+		ctxL4SequenceLength          *int32
+		ctxL4ThroughputTokensPerSec  *float32
+		ctxL4MemoryBandwidthGbps     *float32
+		ctxL4FlashAttention          *uint8
+		ctxL4PagedAttention          *uint8
+		ctxL4SpeculativeTokens       *int32
+		ctxL4SpeculationAcceptRate   *float32
+		ctxL4ContextLengthUsed       *int32
+		ctxL4ActiveSequences         *int32
+		ctxL4FlopsUtilized           *float32
 		ctxL4AttentionImplementation *string
-		ctxL4ComputeDtype          *string
+		ctxL4ComputeDtype            *string
 	)
 	if ctx, ok := sig.Context.(*v1.ArgusSignal_ContextL4); ok && ctx.ContextL4 != nil {
 		c := ctx.ContextL4
@@ -801,31 +827,31 @@ func signalToClickHouseRow(batch driver.Batch, sig *v1.ArgusSignal) error {
 
 	// ── L7 RAG / Retrieval context ────────────────────────────────────────────
 	var (
-		ctxL7Operation           *int32
-		ctxL7QueryText           *string
-		ctxL7ResultsCount        *int32
-		ctxL7TopChunkSource      *string
-		ctxL7ContextWindowPct    *float32
-		ctxL7EmbeddingModel      *string
-		ctxL7VectorIndex         *string
-		ctxL7RerankerApplied     *uint8
-		ctxL7RerankerDelta       *float32
-		ctxL7LatencyEmbeddingMs  *float32
-		ctxL7LatencySearchMs     *float32
-		ctxL7LatencyRerankMs     *float32
-		ctxL7QueryCacheHit       *uint8
-		ctxL7QueryCacheKey       *string
-		ctxL7CitationsUsed       *int32
+		ctxL7Operation            *int32
+		ctxL7QueryText            *string
+		ctxL7ResultsCount         *int32
+		ctxL7TopChunkSource       *string
+		ctxL7ContextWindowPct     *float32
+		ctxL7EmbeddingModel       *string
+		ctxL7VectorIndex          *string
+		ctxL7RerankerApplied      *uint8
+		ctxL7RerankerDelta        *float32
+		ctxL7LatencyEmbeddingMs   *float32
+		ctxL7LatencySearchMs      *float32
+		ctxL7LatencyRerankMs      *float32
+		ctxL7QueryCacheHit        *uint8
+		ctxL7QueryCacheKey        *string
+		ctxL7CitationsUsed        *int32
 		ctxL7CitationOverlapScore *float32
-		ctxL7IndexName           *string
-		ctxL7IndexType           *string
-		ctxL7IndexDocumentCount  *int64
-		ctxL7IndexFreshnessHours *float32
-		ctxL7RerankerScore       *float32
-		ctxL7RerankerModel       *string
-		ctxL7HybridSearch        *uint8
-		ctxL7SparseWeight        *float32
-		ctxL7DenseWeight         *float32
+		ctxL7IndexName            *string
+		ctxL7IndexType            *string
+		ctxL7IndexDocumentCount   *int64
+		ctxL7IndexFreshnessHours  *float32
+		ctxL7RerankerScore        *float32
+		ctxL7RerankerModel        *string
+		ctxL7HybridSearch         *uint8
+		ctxL7SparseWeight         *float32
+		ctxL7DenseWeight          *float32
 	)
 	if ctx, ok := sig.Context.(*v1.ArgusSignal_ContextL7); ok && ctx.ContextL7 != nil {
 		c := ctx.ContextL7
@@ -873,31 +899,31 @@ func signalToClickHouseRow(batch driver.Batch, sig *v1.ArgusSignal) error {
 
 	// ── L8 Agents context ─────────────────────────────────────────────────────
 	var (
-		ctxL8Operation          *int32
-		ctxL8ToolName           *string
-		ctxL8ToolProvider       *string
-		ctxL8ToolResult         *string
-		ctxL8ToolError          *string
-		ctxL8ToolLatencyMs      *float32
-		ctxL8StepNumber         *int32
-		ctxL8TotalSteps         *int32
-		ctxL8PermissionsUsed    []string
+		ctxL8Operation            *int32
+		ctxL8ToolName             *string
+		ctxL8ToolProvider         *string
+		ctxL8ToolResult           *string
+		ctxL8ToolError            *string
+		ctxL8ToolLatencyMs        *float32
+		ctxL8StepNumber           *int32
+		ctxL8TotalSteps           *int32
+		ctxL8PermissionsUsed      []string
 		ctxL8PermissionsRequested []string
-		ctxL8DataFlowTags       []string
-		ctxL8TaskID             *string
-		ctxL8ParentTaskID       *string
-		ctxL8TaskDepth          *int32
-		ctxL8SubtaskCount       *int32
-		ctxL8MemoryOperation    *string
-		ctxL8MemoryItemsRead    *int32
-		ctxL8MemoryItemsWritten *int32
-		ctxL8CodeLanguage       *string
-		ctxL8CodeExecuted       *uint8
-		ctxL8CodeExitCode       *int32
-		ctxL8CodeExecutionTimeMs *float32
-		ctxL8Sandboxed          *uint8
-		ctxL8CapabilitiesUsed   []string
-		ctxL8OrchestratorType   *string
+		ctxL8DataFlowTags         []string
+		ctxL8TaskID               *string
+		ctxL8ParentTaskID         *string
+		ctxL8TaskDepth            *int32
+		ctxL8SubtaskCount         *int32
+		ctxL8MemoryOperation      *string
+		ctxL8MemoryItemsRead      *int32
+		ctxL8MemoryItemsWritten   *int32
+		ctxL8CodeLanguage         *string
+		ctxL8CodeExecuted         *uint8
+		ctxL8CodeExitCode         *int32
+		ctxL8CodeExecutionTimeMs  *float32
+		ctxL8Sandboxed            *uint8
+		ctxL8CapabilitiesUsed     []string
+		ctxL8OrchestratorType     *string
 	)
 	ctxL8PermissionsUsed = []string{}
 	ctxL8PermissionsRequested = []string{}

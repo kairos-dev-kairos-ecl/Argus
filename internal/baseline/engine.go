@@ -2,12 +2,13 @@ package baseline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/argusxdr/argus/internal/metrics"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/argusxdr/argus/internal/metrics"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -172,6 +173,10 @@ type profileData struct {
 // Returns a list of profiles for all (app_id, layer, category) combinations
 // with sufficient historical data.
 func (be *BaselineEngine) queryProfiles(ctx context.Context) ([]profileData, error) {
+	if be.ch == nil {
+		return nil, errors.New("no ClickHouse connection configured")
+	}
+
 	// Calculate the lookback window
 	windowStart := time.Now().Add(-be.config.HistoryWindow)
 

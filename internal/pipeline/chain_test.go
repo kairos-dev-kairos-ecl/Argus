@@ -3,12 +3,18 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
@@ -44,11 +50,11 @@ func testSignal(id string) *v1.ArgusSignal {
 		Timestamp:  timestamppb.Now(),
 		IngestedAt: timestamppb.Now(),
 		Source: &v1.Source{
-			AppId:      "test-app",
-			AppVersion: "1.0.0",
-			SdkVersion: "1.0.0",
+			AppId:       "test-app",
+			AppVersion:  "1.0.0",
+			SdkVersion:  "1.0.0",
 			Environment: "test",
-			InstanceId: "instance-1",
+			InstanceId:  "instance-1",
 		},
 	}
 }
@@ -371,11 +377,11 @@ func TestChainContextCancellation(t *testing.T) {
 	logger, _ := zap.NewDevelopment()
 	defer logger.Sync()
 
-	procCount := 0
+	var procCount atomic.Int64
 	proc := &mockProcessor{
 		name: "counter",
 		modifyFunc: func(sig *v1.ArgusSignal) (*v1.ArgusSignal, error) {
-			procCount++
+			procCount.Add(1)
 			time.Sleep(100 * time.Millisecond) // Simulate work
 			return sig, nil
 		},
@@ -398,7 +404,7 @@ func TestChainContextCancellation(t *testing.T) {
 	<-ctx.Done()
 
 	// Due to cancellation, not all signals should have been processed
-	assert.Less(t, procCount, 20)
+	assert.Less(t, procCount.Load(), int64(20))
 }
 
 // TestConfigValidation verifies PipelineConfig.Validate()
@@ -522,4 +528,238 @@ func TestChain_NoDoubleWrite(t *testing.T) {
 
 	// Exactly one Write must have been called
 	assert.Equal(t, 1, storage.count, "expected exactly one storage.Write per signal, got %d", storage.count)
+}
+
+// enqueueAll enqueues n signals named sig-0..sig-(n-1), retrying while the buffer is full.
+func enqueueAll(t *testing.T, chain *Chain, n int) []string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	ids := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("sig-%d", i)
+		for {
+			err := chain.Enqueue(testSignal(id))
+			if err == nil {
+				break
+			}
+			require.ErrorIs(t, err, ErrPipelineFull)
+			require.True(t, time.Now().Before(deadline), "chain never accepted %s", id)
+			runtime.Gosched()
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// readUntilClosed returns the IDs left on Results and fails if it is never closed.
+func readUntilClosed(t *testing.T, chain *Chain) []string {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	ids := []string{}
+	for {
+		select {
+		case sig, ok := <-chain.Results():
+			if !ok {
+				return ids
+			}
+			ids = append(ids, sig.SignalId)
+		case <-timeout:
+			t.Fatalf("Results was not closed; read %v", ids)
+		}
+	}
+}
+
+func shutdownWithin(chain *Chain, d time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	return chain.Shutdown(ctx)
+}
+
+func TestChainShutdownKeepsResultsReadable(t *testing.T) {
+	chain := NewChain(&mockProcessor{name: "pass"})
+	chain.Start(context.Background())
+	want := enqueueAll(t, chain, 50)
+
+	require.NoError(t, shutdownWithin(chain, 5*time.Second))
+
+	assert.Equal(t, want, readUntilClosed(t, chain))
+}
+
+func TestChainShutdownWaitsForInFlightSignal(t *testing.T) {
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	chain := NewChain(&mockProcessor{
+		name: "gated",
+		modifyFunc: func(sig *v1.ArgusSignal) (*v1.ArgusSignal, error) {
+			entered <- struct{}{}
+			<-release
+			return sig, nil
+		},
+	})
+	chain.Start(context.Background())
+	want := enqueueAll(t, chain, 3)
+	<-entered
+
+	// The worker is held inside a processor, so this deadline must expire.
+	// Only the signal in hand can still be delivered after that.
+	err := shutdownWithin(chain, 20*time.Millisecond)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorIs(t, chain.Enqueue(testSignal("late")), ErrChainShutdown)
+
+	close(release)
+	assert.Equal(t, want[:1], readUntilClosed(t, chain))
+}
+
+func TestChainConcurrentEnqueueAndShutdown(t *testing.T) {
+	chain := NewChainWithBufferSize(16, &mockProcessor{name: "pass"})
+	chain.Start(context.Background())
+
+	received := map[string]int{}
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for sig := range chain.Results() {
+			received[sig.SignalId]++
+		}
+	}()
+
+	const senders = 8
+	accepted := make([][]string, senders)
+	underway := make(chan struct{}, senders)
+	var wg sync.WaitGroup
+	for s := 0; s < senders; s++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				id := fmt.Sprintf("%d-%d", s, i)
+				err := chain.Enqueue(&v1.ArgusSignal{SignalId: id})
+				switch {
+				case err == nil:
+					accepted[s] = append(accepted[s], id)
+					if len(accepted[s]) == 1 {
+						underway <- struct{}{}
+					}
+				case errors.Is(err, ErrChainShutdown):
+					return
+				case !errors.Is(err, ErrPipelineFull):
+					t.Errorf("unexpected Enqueue error: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	for s := 0; s < senders; s++ {
+		<-underway
+	}
+
+	require.NoError(t, shutdownWithin(chain, 10*time.Second))
+	wg.Wait()
+	<-readerDone
+
+	want := map[string]int{}
+	for _, ids := range accepted {
+		for _, id := range ids {
+			want[id] = 1
+		}
+	}
+	assert.Equal(t, len(want), len(received))
+	assert.True(t, maps.Equal(want, received), "every accepted signal must be delivered exactly once")
+}
+
+func TestChainShutdownDeadlineWithFullOutput(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	chain := NewChainWithBufferSize(2, &mockProcessor{name: "pass"})
+	chain.SetLogger(zap.New(core))
+	chain.Start(context.Background())
+	// Two results fill the output, one is in the worker's hand, two wait in the input.
+	want := enqueueAll(t, chain, 5)
+
+	err := shutdownWithin(chain, 20*time.Millisecond)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// A second call waits for the worker, which must end although nobody reads.
+	err = shutdownWithin(chain, 5*time.Second)
+	require.Error(t, err, "signals were lost, so a later Shutdown must not report success")
+	assert.NotErrorIs(t, err, context.DeadlineExceeded, "worker did not stop")
+
+	require.Equal(t, 1, logs.Len())
+	assert.EqualValues(t, 3, logs.All()[0].ContextMap()["abandoned"])
+	assert.Equal(t, want[:2], readUntilClosed(t, chain))
+}
+
+func TestChainShutdownDeadlineCancelsProcessor(t *testing.T) {
+	chain := NewChain(ctxProcessor{})
+	chain.Start(context.Background())
+	enqueueAll(t, chain, 1)
+
+	assert.ErrorIs(t, shutdownWithin(chain, 20*time.Millisecond), context.DeadlineExceeded)
+	assert.Empty(t, readUntilClosed(t, chain))
+}
+
+// ctxProcessor blocks until its context ends.
+type ctxProcessor struct{}
+
+func (ctxProcessor) Name() string { return "ctx" }
+
+func (ctxProcessor) Process(ctx context.Context, _ *v1.ArgusSignal) (*v1.ArgusSignal, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestChainShutdownTwice(t *testing.T) {
+	chain := NewChain(&mockProcessor{name: "pass"})
+	chain.Start(context.Background())
+	want := enqueueAll(t, chain, 10)
+
+	errs := make(chan error, 4)
+	for i := 0; i < cap(errs); i++ {
+		go func() { errs <- shutdownWithin(chain, 5*time.Second) }()
+	}
+	for i := 0; i < cap(errs); i++ {
+		assert.NoError(t, <-errs)
+	}
+	assert.NoError(t, shutdownWithin(chain, 5*time.Second))
+	assert.Equal(t, want, readUntilClosed(t, chain))
+}
+
+func TestChainShutdownBeforeStart(t *testing.T) {
+	for _, queued := range []int{0, 5} {
+		t.Run(fmt.Sprintf("%d queued", queued), func(t *testing.T) {
+			chain := NewChain(&mockProcessor{name: "pass"})
+			want := enqueueAll(t, chain, queued)
+
+			require.NoError(t, shutdownWithin(chain, 2*time.Second))
+			assert.ErrorIs(t, chain.Enqueue(testSignal("late")), ErrChainShutdown)
+
+			chain.Start(context.Background()) // must be harmless
+			assert.Equal(t, want, readUntilClosed(t, chain))
+		})
+	}
+}
+
+func TestChainStartContextCancelStopsBlockedWorker(t *testing.T) {
+	chain := NewChainWithBufferSize(1, &mockProcessor{name: "pass"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	chain.Start(ctx)
+	want := enqueueAll(t, chain, 3) // output full, one in hand, one waiting
+
+	cancel()
+
+	// The worker ends without a reader, and nothing is accepted once it has.
+	err := shutdownWithin(chain, 5*time.Second)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, chain.Enqueue(testSignal("late")), ErrChainShutdown)
+	assert.Equal(t, want[:1], readUntilClosed(t, chain))
+}
+
+func TestChainRefusesSignalsAfterStartContextCancelled(t *testing.T) {
+	chain := NewChain(&mockProcessor{name: "pass"})
+	ctx, cancel := context.WithCancel(context.Background())
+	chain.Start(ctx)
+	cancel()
+	readUntilClosed(t, chain)
+
+	assert.ErrorIs(t, chain.Enqueue(testSignal("late")), ErrChainShutdown)
 }

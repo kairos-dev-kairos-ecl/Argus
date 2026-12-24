@@ -2,6 +2,9 @@ package kairos
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -42,34 +45,19 @@ func TestClientEvaluatePolicy(t *testing.T) {
 	assert.Equal(t, 1, mockServer.CallCount)
 }
 
+// The server never answers, so only the client's timeout can end the call.
 func TestClientTimeout(t *testing.T) {
-	logger := zap.NewNop()
-	defer logger.Sync()
+	stop := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stop }))
+	defer server.Close()
+	defer close(stop) // first, or Close waits for the handler
 
-	mockServer, err := NewMockKairosServer()
-	require.NoError(t, err)
-	defer mockServer.Close()
+	client := NewClient(server.URL, 10*time.Millisecond, zap.NewNop())
+	_, err := client.EvaluatePolicy(context.Background(), &PolicyRequest{SignalID: "test-signal-1"})
 
-	client := NewClient(mockServer.GetEndpoint(), 1*time.Millisecond, logger)
-
-	req := &PolicyRequest{
-		SignalID:   "test-signal-1",
-		TraceID:    "test-trace-1",
-		Layer:      "L7",
-		Category:   "api-call",
-		RuleID:     "test-rule-1",
-		RuleName:   "Test Rule",
-		Confidence: 0.8,
-		Data:       make(map[string]interface{}),
-		Timestamp:  time.Now().Unix(),
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-
-	_, err = client.EvaluatePolicy(ctx, req)
-	// Either context timeout or client timeout should occur
-	assert.Error(t, err)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	assert.True(t, netErr.Timeout(), "%v", err)
 }
 
 func TestClientHealth(t *testing.T) {

@@ -2,12 +2,12 @@ package ingest
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/argusxdr/argus/internal/auth"
-	"go.uber.org/zap"
 )
 
 // SessionResponse represents a single session in the list response
@@ -40,23 +40,14 @@ func (h *QueryHandler) handleListSessions(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// List active sessions for user
-	sessions, err := h.authService.SessionStore.GetSessionByUserID(r.Context(), userID.String())
+	sessions, err := h.authService.SessionMgr.List(r.Context(), userID)
 	if err != nil {
-		h.log.Error("failed to list sessions", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to list sessions", err)
 		return
 	}
 
-	// Filter to active sessions and build response
 	var activeSessions []SessionResponse
-	now := time.Now()
 	for _, sess := range sessions {
-		// Skip revoked or expired sessions
-		if sess.RevokedAt != nil || sess.ExpiresAt < now.Unix() {
-			continue
-		}
-
 		activeSessions = append(activeSessions, SessionResponse{
 			ID:         sess.ID,
 			UserAgent:  sess.UserAgent,
@@ -73,7 +64,7 @@ func (h *QueryHandler) handleListSessions(w http.ResponseWriter, r *http.Request
 }
 
 // handleRevokeSession revokes a single session by ID
-// Returns 404 if not found, 403 if not owned by current user, 204 on success
+// Returns 404 if the current user has no such session, 204 on success
 func (h *QueryHandler) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	if !h.authAvailable() {
 		jsonError(w, "auth service unavailable", http.StatusServiceUnavailable)
@@ -96,32 +87,13 @@ func (h *QueryHandler) handleRevokeSession(w http.ResponseWriter, r *http.Reques
 	}
 	sessionID := parts[0]
 
-	// Fetch the session to verify ownership
-	sessions, err := h.authService.SessionStore.GetSessionByUserID(r.Context(), userID.String())
-	if err != nil {
-		h.log.Error("failed to fetch sessions", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	// Find the session and verify ownership
-	var found bool
-	for _, sess := range sessions {
-		if sess.ID == sessionID {
-			found = true
-			break
-		}
-	}
-
-	if !found {
+	err := h.authService.SessionMgr.Revoke(r.Context(), userID, sessionID)
+	if errors.Is(err, auth.ErrSessionInvalid) { // also if it is another user's
 		jsonError(w, "session not found", http.StatusNotFound)
 		return
 	}
-
-	// Revoke the session
-	if err := h.authService.SessionStore.RevokeSession(r.Context(), sessionID); err != nil {
-		h.log.Error("failed to revoke session", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+	if err != nil {
+		h.serverError(w, "failed to revoke session", err)
 		return
 	}
 
@@ -148,25 +120,10 @@ func (h *QueryHandler) handleRevokeOtherSessions(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// List all sessions for user
-	sessions, err := h.authService.SessionStore.GetSessionByUserID(r.Context(), userID.String())
+	revokedCount, err := h.authService.SessionMgr.RevokeAll(r.Context(), userID, currentSessionID)
 	if err != nil {
-		h.log.Error("failed to list sessions", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to revoke sessions", err)
 		return
-	}
-
-	// Revoke all except current
-	revokedCount := 0
-	for _, sess := range sessions {
-		if sess.ID != currentSessionID {
-			if err := h.authService.SessionStore.RevokeSession(r.Context(), sess.ID); err != nil {
-				h.log.Warn("failed to revoke session", zap.String("session_id", sess.ID), zap.Error(err))
-				// Continue revoking others even if one fails
-				continue
-			}
-			revokedCount++
-		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

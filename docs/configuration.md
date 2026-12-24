@@ -101,20 +101,24 @@ baseline:
   profile_retention: "30d"
 
 auth:
-  # JWT signing key (RS256 — provide PEM-encoded private key path)
-  jwt_private_key_path:  "secrets/jwt_private.pem"
-  jwt_public_key_path:   "secrets/jwt_public.pem"
-  # Token lifetimes
-  access_token_ttl:  "1h"
-  refresh_token_ttl: "7d"
+  session:
+    # A login ends when it was not used for this long (at least 5m) ...
+    idle_timeout: "12h"
+    # ... and in any case after this long
+    max_lifetime: "168h"
   # CSRF
   csrf_enabled: true
   csrf_cookie_secure: false   # Set true in production (HTTPS only)
   # MFA
   mfa_issuer: "ArgusXDR"
-  # Password policy
-  min_password_length: 12
-  hibp_check_enabled:  true   # HIBP breach check (fail-open on network error)
+  # New passwords need 15 characters, at most 72 bytes, and must not be known from
+  # a breach. This service is asked with the first 5 characters of the SHA-1 hash.
+  # If it does not answer, the password is accepted and a warning logged. It can be
+  # a mirror with the same API; https:// is required except on this machine.
+  # The host is logged at startup if it is not this one.
+  # Environment: ARGUS_AUTH_BREACH_CHECK_URL
+  breach_check:
+    url: "https://api.pwnedpasswords.com/range/"
 
 notify:
   # Notification dispatcher settings
@@ -166,7 +170,11 @@ Every config key can be overridden with an environment variable prefixed `ARGUS_
 | `storage.redis.password` | `ARGUS_STORAGE_REDIS_PASSWORD` |
 | `ingest.queue_capacity` | `ARGUS_INGEST_QUEUE_CAPACITY` |
 | `ingest.batch_size` | `ARGUS_INGEST_BATCH_SIZE` |
-| `auth.jwt_private_key_path` | `ARGUS_AUTH_JWT_PRIVATE_KEY_PATH` |
+| `server.data_dir` | `ARGUS_SERVER_DATA_DIR` |
+| `database.postgres.dsn` | `ARGUS_DATABASE_POSTGRES_DSN` |
+| `database.postgres.retry_for` | `ARGUS_DATABASE_POSTGRES_RETRY_FOR` |
+| `auth.session.idle_timeout` | `ARGUS_AUTH_SESSION_IDLE_TIMEOUT` |
+| `auth.session.max_lifetime` | `ARGUS_AUTH_SESSION_MAX_LIFETIME` |
 | `logging.level` | `ARGUS_LOGGING_LEVEL` |
 
 Environment variables take precedence over the config file.
@@ -186,24 +194,24 @@ storage:
     dsn: "postgres://argus:dev-password@localhost:5432/argus?sslmode=disable"
   redis:
     password: "dev-redis-password"
-auth:
-  jwt_private_key_path: "secrets/jwt_private.pem"
 ```
 
 ### Production
 
 Use environment variables injected by your secrets manager (Vault, AWS Secrets Manager, Kubernetes Secrets). Never put production credentials in a committed config file.
 
-JWT keys should be generated once and stored in your secrets manager:
+The server needs two keys: one signs access tokens, the other encrypts the MFA secrets of users. Set them with `ARGUS_JWT_PRIVATE_KEY_PEM` (an RSA key of at least 2048 bits, PEM) and `ARGUS_MFA_ENCRYPTION_KEY` (32 bytes in base64):
 
 ```bash
-# Generate RS256 key pair
-openssl genrsa -out secrets/jwt_private.pem 2048
-openssl rsa -in secrets/jwt_private.pem -pubout -out secrets/jwt_public.pem
-chmod 600 secrets/jwt_private.pem
+openssl genrsa 2048
+openssl rand -base64 32
 ```
 
-The `secrets/` directory is gitignored.
+A key that is not set is created at the first start and kept in the data directory, `server.data_dir` (default `~/.argus/data`), as `jwt_private_key.pem` and `mfa_encryption.key`. Only the user that runs the server can read these files; on Windows that depends on the permissions of the directory. The directory must outlast the server, so in a container it has to be on a volume. Its filesystem must support hard links. Include it in backups: without the MFA key no user with MFA can log in, and with another signing key everybody has to log in again.
+
+The server does not start if a key is invalid or cannot be saved. It never replaces a key that is there. When it creates one it logs the warning `created a new key`: after the first start, that means that the data directory was lost.
+
+It does not start without PostgreSQL either. It tries to connect for `database.postgres.retry_for` (default `60s`, at least `1s`), then exits with an error, as it does when a migration fails. The DSN must be a `postgres://` URL.
 
 ---
 
@@ -243,7 +251,7 @@ A degraded component produces output like:
 }
 ```
 
-Redis degradation is non-fatal — ingest continues. ClickHouse or PostgreSQL degradation means signals cannot be persisted or auth cannot be validated.
+Redis degradation is non-fatal — ingest continues. ClickHouse degradation means signals cannot be persisted. If PostgreSQL goes away while the server runs, requests that need a login get 503 until it is back, those with a recently checked login after up to 30 seconds.
 
 ---
 

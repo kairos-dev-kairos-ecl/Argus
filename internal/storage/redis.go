@@ -121,8 +121,3 @@ func (r *Redis) Client() *redis.Client {
 func (r *Redis) DeleteKey(ctx context.Context, key string) error {
 	return r.client.Del(ctx, key).Err()
 }
-
-// FlushAll removes all keys from Redis (use with caution, typically only in tests).
-func (r *Redis) FlushAll(ctx context.Context) error {
-	return r.client.FlushAll(ctx).Err()
-}

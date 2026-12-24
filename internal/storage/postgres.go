@@ -3,7 +3,10 @@ package storage
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
@@ -19,11 +22,17 @@ type Postgres struct {
 	Pool *pgxpool.Pool
 }
 
+const (
+	connectTimeout = 5 * time.Second // for one try, unless the DSN sets connect_timeout
+	pingTimeout    = time.Second
+	connectPause   = 2 * time.Second // between tries
+)
+
 //go:embed migrations/*.sql
 var migrations embed.FS
 
 // MigrateDB executes all pending migrations against a PostgreSQL connection pool.
-// It is safe to call multiple times; migrations are idempotent (CREATE TABLE IF NOT EXISTS).
+// It is safe to call multiple times: applied versions are recorded and not run again.
 // Pass log=nil to disable logging.
 func MigrateDB(ctx context.Context, pool *pgxpool.Pool, dsn string, log *zap.Logger) error {
 	if log == nil {
@@ -41,15 +50,12 @@ func MigrateDB(ctx context.Context, pool *pgxpool.Pool, dsn string, log *zap.Log
 		return fmt.Errorf("failed to create migrator: %w", err)
 	}
 
-	// Run up migrations
-	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-		return fmt.Errorf("failed to run migrations: %w", err)
-	}
-
-	log.Info("database migrations completed successfully")
-
-	// Clean up migration instance resources
+	// Run up migrations. The migrator has its own connection, closed either way
+	upErr := m.Up()
 	srcErr, dbErr := m.Close()
+	if upErr != nil && !errors.Is(upErr, migrate.ErrNoChange) {
+		return fmt.Errorf("failed to run migrations: %w", upErr)
+	}
 	if srcErr != nil {
 		return fmt.Errorf("migration source error: %w", srcErr)
 	}
@@ -57,36 +63,72 @@ func MigrateDB(ctx context.Context, pool *pgxpool.Pool, dsn string, log *zap.Log
 		return fmt.Errorf("migration db error: %w", dbErr)
 	}
 
+	log.Info("database migrations completed successfully")
+
 	return nil
 }
 
-// NewPostgres creates a pgx connection pool and runs all pending up-migrations.
-// It is safe to call multiple times; migrations are idempotent (CREATE TABLE IF NOT EXISTS).
+// NewPostgres is ConnectPostgres with one try.
+func NewPostgres(ctx context.Context, dsn string) (*Postgres, error) {
+	return ConnectPostgres(ctx, dsn, 0, nil)
+}
+
+// ConnectPostgres creates a pgx connection pool and runs all pending
+// up-migrations. While the database cannot be reached it tries again, for as long
+// as retryFor. Pass log=nil to disable logging. The pool connects again by itself
+// if the database goes away later.
 //
 // dsn format: "postgres://[user[:password]@][netloc][:port][/dbname][?param1=value1&...]"
 // Example: "postgres://postgres:password@localhost:5432/argus"
-func NewPostgres(ctx context.Context, dsn string) (*Postgres, error) {
-	// Create the connection pool
-	pool, err := pgxpool.New(ctx, dsn)
+func ConnectPostgres(ctx context.Context, dsn string, retryFor time.Duration, log *zap.Logger) (*Postgres, error) {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	// pgx also takes "host=... user=...", but the migrator does not. The errors of
+	// pgx and net/url can quote the password.
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil || (!strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://")) {
+		return nil, errors.New("the postgres DSN must be a valid postgres:// URL, " +
+			"with special characters in the password percent-encoded, and each parameter must be valid: " +
+			"check sslmode, and that the file named by sslrootcert, sslcert or sslkey can be read")
+	}
+	if cfg.ConnConfig.ConnectTimeout == 0 {
+		cfg.ConnConfig.ConnectTimeout = connectTimeout
+	}
+	// Idle connections are tried before use. If they hang, a request must have
+	// time left to open a new one.
+	if cfg.PingTimeout == 0 {
+		cfg.PingTimeout = pingTimeout
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create postgres pool: %w", err)
 	}
 
-	// Verify connectivity with a ping
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("failed to ping postgres: %w", err)
+	deadline := time.Now().Add(retryFor)
+	for {
+		pingCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+		err = pool.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			pool.Close()
+			return nil, fmt.Errorf("failed to ping postgres: %w", err)
+		}
+		log.Warn("postgres does not answer yet, trying again", zap.Error(err))
+		select {
+		case <-ctx.Done():
+		case <-time.After(min(connectPause, time.Until(deadline))):
+		}
 	}
 
-	// Run migrations
-	if err := MigrateDB(ctx, pool, dsn, zap.NewNop()); err != nil {
+	if err := MigrateDB(ctx, pool, dsn, log); err != nil {
 		pool.Close()
 		return nil, err
 	}
-
-	return &Postgres{
-		Pool: pool,
-	}, nil
+	return &Postgres{Pool: pool}, nil
 }
 
 // Close closes the PostgreSQL connection pool.

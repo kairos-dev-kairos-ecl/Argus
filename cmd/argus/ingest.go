@@ -31,47 +31,53 @@ var ingestCmd = &cobra.Command{
 	Use:   "ingest",
 	Short: "Start the Argus ingest subsystem only",
 	Long:  `Start the Argus ingest receiver (gRPC, HTTP, OTLP) without the query API.`,
-	RunE:  runIngest,
+}
+
+// ingestFlags maps settings to the flags of argus ingest. See bindFlags.
+var ingestFlags = map[string]string{
+	"server.grpc.addr":        "grpc-addr",
+	"server.http.addr":        "http-addr",
+	"database.postgres.dsn":   "postgres-dsn",
+	"database.clickhouse.dsn": "clickhouse-dsn",
+	"ingest.queue.capacity":   "queue-capacity",
+	"storage.batch.size":      "batch-size",
+	"storage.batch.interval":  "batch-interval",
+	"logging.dev":             "dev",
 }
 
 func init() {
+	// Not in the declaration: runIngest refers to the command
+	ingestCmd.RunE = runIngest
 	rootCmd.AddCommand(ingestCmd)
 
 	// gRPC server flags
 	ingestCmd.Flags().String("grpc-addr", "localhost:5001", "gRPC server address")
-	viper.BindPFlag("server.grpc.addr", ingestCmd.Flags().Lookup("grpc-addr"))
 
 	// HTTP server flags (for receivers and metrics only)
 	ingestCmd.Flags().String("http-addr", "localhost:8080", "HTTP server address")
 	viper.BindEnv("server.http.addr", "ARGUS_SERVER_HTTP_ADDR")
-	viper.BindPFlag("server.http.addr", ingestCmd.Flags().Lookup("http-addr"))
 
 	// Database flags
 	ingestCmd.Flags().String("postgres-dsn", "postgres://postgres:password@localhost:5432/argus", "PostgreSQL DSN")
-	viper.BindPFlag("database.postgres.dsn", ingestCmd.Flags().Lookup("postgres-dsn"))
 
 	ingestCmd.Flags().String("clickhouse-dsn", "localhost:9000", "ClickHouse address (host:port)")
 	viper.BindEnv("database.clickhouse.dsn", "ARGUS_DATABASE_CLICKHOUSE_DSN")
-	viper.BindPFlag("database.clickhouse.dsn", ingestCmd.Flags().Lookup("clickhouse-dsn"))
 
 	// Queue flags
 	ingestCmd.Flags().Int("queue-capacity", 100000, "Ingest queue capacity")
-	viper.BindPFlag("ingest.queue.capacity", ingestCmd.Flags().Lookup("queue-capacity"))
 
 	// Batch writer flags
 	ingestCmd.Flags().Int("batch-size", 500, "ClickHouse batch writer size")
-	viper.BindPFlag("storage.batch.size", ingestCmd.Flags().Lookup("batch-size"))
 
 	ingestCmd.Flags().Duration("batch-interval", 2*time.Second, "ClickHouse batch flush interval")
-	viper.BindPFlag("storage.batch.interval", ingestCmd.Flags().Lookup("batch-interval"))
 
 	// Logging flags
 	ingestCmd.Flags().Bool("dev", false, "Enable development logging (more verbose)")
-	viper.BindPFlag("logging.dev", ingestCmd.Flags().Lookup("dev"))
 }
 
 // runIngest starts the Argus ingest subsystem only.
 func runIngest(cmd *cobra.Command, args []string) error {
+	bindFlags(ingestCmd, ingestFlags)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

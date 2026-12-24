@@ -95,7 +95,7 @@ func (h *QueryHandler) handleListAuditLog(w http.ResponseWriter, r *http.Request
 
 	entries, err := h.authService.AuditLog.GetEntries(r.Context(), nil, limit, offset)
 	if err != nil {
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		h.serverError(w, "failed to list audit log", err)
 		return
 	}
 

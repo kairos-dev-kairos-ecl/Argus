@@ -1,0 +1,21 @@
+<clickhouse>
+  <!-- An error can quote a value of many megabytes, and each of these two loggers
+       makes several copies of it, for as long as the log is being written. They
+       would also put the SQL of users in the server log. Failed queries of the
+       main user are still in system.query_log.
+
+       Also set MALLOC_CONF=oversize_threshold:4194304 for the container, so that
+       the memory of large blocks goes back to the system at once. -->
+  <logger>
+    <levels>
+      <logger>
+        <name>executeQuery</name>
+        <level>none</level>
+      </logger>
+      <logger>
+        <name>TCPHandler</name>
+        <level>none</level>
+      </logger>
+    </levels>
+  </logger>
+</clickhouse>

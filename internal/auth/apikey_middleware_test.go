@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -239,4 +240,22 @@ func TestAPIKeyFromContext(t *testing.T) {
 		assert.False(t, ok, "should not find API key in context")
 		assert.Nil(t, retrieved, "should return nil when key not in context")
 	})
+}
+
+type failingApiKeyStore struct{ *fakeApiKeyStore }
+
+func (failingApiKeyStore) GetByHash(context.Context, string) (*APIKey, error) {
+	return nil, errors.New("connection refused")
+}
+
+// 401 would tell the sender that its key is bad.
+func TestAPIKeyMiddleware_StoreFailure(t *testing.T) {
+	handler := APIKeyMiddleware(failingApiKeyStore{newFakeApiKeyStore()}, "signals:write")(
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("next handler must not run") }))
+	req := httptest.NewRequest("POST", "/v1/signals", nil)
+	req.Header.Set("X-Argus-API-Key", "argus_sk_any")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.NotContains(t, w.Body.String(), "refused")
 }

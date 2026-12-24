@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/oschwald/geoip2-golang"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,25 +29,13 @@ func newMockGeoIPEnricher(t *testing.T, mockReader *geoip2.Reader, redisClient *
 	return enricher
 }
 
-// createTestRedisClient creates a temporary Redis client for testing
+// createTestRedisClient returns a client of an in-memory Redis private to the
+// test, so no test can touch data on a real server.
 func createTestRedisClient(t *testing.T) *redis.Client {
-	opts := &redis.Options{
-		Addr: "localhost:6379",
-	}
-	client := redis.NewClient(opts)
-
-	ctx := context.Background()
-	if err := client.Ping(ctx).Err(); err != nil {
-		t.Skip("Redis not available for testing")
-	}
-
-	// Clean up test data before starting
-	_ = client.FlushDB(ctx)
-
+	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 	t.Cleanup(func() {
 		_ = client.Close()
 	})
-
 	return client
 }
 
@@ -194,12 +184,13 @@ func TestGeoIPEnricher_RedisCacheHit(t *testing.T) {
 	err := redisClient.Set(ctx, cacheKey, data, 24*time.Hour).Err()
 	require.NoError(t, err)
 
-	// Create enricher with nil reader (cache should prevent any reader access)
+	// Create enricher with nil reader (cache should prevent any reader access).
+	// A cache hit increments the counter, so it must be set.
 	enricher := &GeoIPEnricher{
 		reader:  nil,
 		redis:   redisClient,
 		logger:  zap.NewNop(),
-		metrics: &GeoIPMetrics{},
+		metrics: &GeoIPMetrics{cached: prometheus.NewCounter(prometheus.CounterOpts{Name: "test_geoip_cached_total"})},
 	}
 
 	result, err := enricher.LookupIP(ctx, testIP)
@@ -208,8 +199,8 @@ func TestGeoIPEnricher_RedisCacheHit(t *testing.T) {
 	assert.Equal(t, "US", *result.Country)
 	assert.Equal(t, "CA", *result.Region)
 	assert.Equal(t, "San Francisco", *result.City)
-	assert.Equal(t, 37.7749, *result.Latitude)
-	assert.Equal(t, -122.4194, *result.Longitude)
+	assert.Equal(t, float32(37.7749), *result.Latitude)
+	assert.Equal(t, float32(-122.4194), *result.Longitude)
 }
 
 // TestGeoIPEnricher_RedisFallback tests that direct MaxMind lookup happens on Redis error

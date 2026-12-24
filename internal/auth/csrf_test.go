@@ -11,10 +11,10 @@ import (
 
 func TestCSRFMiddleware_SafeMethods(t *testing.T) {
 	tests := []struct {
-		name        string
-		method      string
-		hasCookie   bool
-		expectCode  int
+		name         string
+		method       string
+		hasCookie    bool
+		expectCode   int
 		expectCookie bool
 	}{
 		{
@@ -29,7 +29,7 @@ func TestCSRFMiddleware_SafeMethods(t *testing.T) {
 			method:       http.MethodGet,
 			hasCookie:    true,
 			expectCode:   http.StatusOK,
-			expectCookie: true,
+			expectCookie: false,
 		},
 		{
 			name:         "HEAD without cookie generates and sets token",
@@ -75,6 +75,12 @@ func TestCSRFMiddleware_SafeMethods(t *testing.T) {
 			// Check for header
 			if tt.expectCode == http.StatusOK {
 				assert.NotEmpty(t, w.Header().Get("X-CSRF-Token"), "should set X-CSRF-Token header")
+			}
+
+			// An existing cookie is reused: same token echoed, no new cookie
+			if tt.hasCookie {
+				assert.Equal(t, "test-token-value", w.Header().Get("X-CSRF-Token"), "should reuse the existing token")
+				assert.Empty(t, w.Result().Cookies(), "should not replace an existing cookie")
 			}
 
 			// Check for cookie

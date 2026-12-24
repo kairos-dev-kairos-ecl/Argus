@@ -12,22 +12,25 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// noRefillRate (tokens/s) is one token per 1000s, so a burst assertion cannot
+// be changed by a slow or paused test runner.
+const noRefillRate = 0.001
+
 func TestAPIKeyTokenBucketLimiter(t *testing.T) {
 	tests := []struct {
-		name           string
-		burst          float64
-		rate           float64
-		requests       int
-		expectedPass   int
-		expectedFail   int
-		wait           bool
-		waitDuration   time.Duration
-		description    string
+		name         string
+		burst        float64
+		rate         float64
+		requests     int
+		expectedPass int
+		expectedFail int
+		waitDuration time.Duration
+		description  string
 	}{
 		{
 			name:         "Test 1: 10 rapid-fire requests with same API key all pass (burst = 10)",
 			burst:        10,
-			rate:         1000,
+			rate:         noRefillRate,
 			requests:     10,
 			expectedPass: 10,
 			expectedFail: 0,
@@ -36,7 +39,7 @@ func TestAPIKeyTokenBucketLimiter(t *testing.T) {
 		{
 			name:         "Test 2: Request 11 within rapid-fire is denied (429)",
 			burst:        10,
-			rate:         1000,
+			rate:         noRefillRate,
 			requests:     11,
 			expectedPass: 10,
 			expectedFail: 1,
@@ -49,9 +52,10 @@ func TestAPIKeyTokenBucketLimiter(t *testing.T) {
 			requests:     10,
 			expectedPass: 10,
 			expectedFail: 0,
-			wait:         true,
-			waitDuration: 15 * time.Millisecond,
-			description:  "After waiting ~15ms, tokens should refill",
+			// At 1000 tokens/s this refills the whole burst. Sleeping longer
+			// than asked changes nothing, because the bucket is capped.
+			waitDuration: 20 * time.Millisecond,
+			description:  "After waiting, a drained bucket serves a full burst again",
 		},
 	}
 
@@ -68,47 +72,48 @@ func TestAPIKeyTokenBucketLimiter(t *testing.T) {
 				Scopes:    []string{"signals:write"},
 			}
 
-			pass := 0
-			fail := 0
+			// The middleware under test, in front of a handler that returns 200
+			handler := limiter.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
 
-			for i := 0; i < tt.requests; i++ {
-				// Create request and inject key into context
-				req := httptest.NewRequest("POST", "/v1/signals", nil)
-				ctx := context.WithValue(req.Context(), auth.APIKeyContextKey, key1)
-				req = req.WithContext(ctx)
+			send := func(n int) (pass, fail int) {
+				for i := 0; i < n; i++ {
+					// Create request and inject key into context
+					req := httptest.NewRequest("POST", "/v1/signals", nil)
+					ctx := context.WithValue(req.Context(), auth.APIKeyContextKey, key1)
+					w := httptest.NewRecorder()
 
-				// Create response recorder
-				w := httptest.NewRecorder()
+					handler.ServeHTTP(w, req.WithContext(ctx))
 
-				// Create a next handler that returns 200
-				nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusOK)
-				})
-
-				// Get the middleware
-				middleware := limiter.Middleware()
-				handler := middleware(nextHandler)
-
-				// Call handler
-				handler.ServeHTTP(w, req)
-
-				if w.Code == http.StatusOK {
-					pass++
-				} else if w.Code == http.StatusTooManyRequests {
-					fail++
+					switch w.Code {
+					case http.StatusOK:
+						pass++
+					case http.StatusTooManyRequests:
+						fail++
+					}
 				}
+				return pass, fail
 			}
 
+			pass, fail := send(tt.requests)
 			assert.Equal(t, tt.expectedPass, pass, "expected %d requests to pass, got %d", tt.expectedPass, pass)
 			assert.Equal(t, tt.expectedFail, fail, "expected %d requests to fail, got %d", tt.expectedFail, fail)
+
+			if tt.waitDuration > 0 {
+				// The initial tokens are spent, so these can only pass on refilled ones
+				time.Sleep(tt.waitDuration)
+				pass, fail = send(int(tt.burst))
+				assert.Equal(t, int(tt.burst), pass, "expected a full burst to pass after waiting")
+				assert.Equal(t, 0, fail, "expected no rejections after waiting")
+			}
 		})
 	}
 }
 
 func TestAPIKeyTokenBucketLimiter_IsolatedBuckets(t *testing.T) {
 	t.Run("Test 3: Two distinct API keys get isolated buckets", func(t *testing.T) {
-		// Use a lower rate and burst to make the test less sensitive to timing
-		limiter := NewAPIKeyTokenBucketLimiter(1000, 10)
+		limiter := NewAPIKeyTokenBucketLimiter(noRefillRate, 10)
 
 		// Create two different keys
 		key1 := &auth.APIKey{

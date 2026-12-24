@@ -176,12 +176,12 @@ SDK / Apps (Python · TypeScript · gRPC · HTTP · OTLP)
 - API endpoints: `GET /api/v1/traces/recent`, `GET /api/v1/traces/{id}/graph`, `GET /api/v1/conversations/{id}/behaviour`
 
 ### Authentication & Security
-- JWT (RS256) with 1-hour access tokens and rotating HttpOnly refresh cookies
+- JWT (RS256) with 15-minute access tokens, sessions that can be revoked, and rotating HttpOnly refresh cookies
 - RBAC: `admin`, `analyst`, `viewer` roles with permission-based enforcement
 - TOTP/MFA with RFC 6238 implementation and one-time backup codes
 - API keys with scope control (`signals:write`) and Redis-cached validation
 - CSRF double-submit cookie protection on all auth mutation endpoints
-- HIBP password breach check on account creation (fail-open on network error)
+- Passwords of at least 15 characters, checked against known breaches (HIBP) whenever one is set; accepted with a logged warning if the service does not answer
 
 ### Operator Interfaces
 - **React Dashboard** (`web/`) — 22 pages: Signals, Traces, Alerts, Rules, Incidents (MITRE ATLAS), Users, Audit, API Keys, IAM, Settings

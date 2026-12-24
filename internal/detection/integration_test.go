@@ -3,19 +3,13 @@
 // Package detection_test provides end-to-end integration tests for the full
 // signal → detection engine → alert pipeline.
 //
-// Run with:
+// Run with ARGUS_TEST_POSTGRES_DSN and ARGUS_TEST_REDIS_ADDR set:
 //
-//	TEST_POSTGRES_DSN=postgres://argus:argus@localhost:5432/argus_test?sslmode=disable \
-//	TEST_REDIS_DSN=localhost:6379 \
 //	go test -tags=integration ./internal/detection/ -run TestIntegration -timeout 180s
 package detection_test
 
 import (
 	"context"
-	"os"
-	"path/filepath"
-	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,11 +23,14 @@ import (
 	"github.com/argusxdr/argus/internal/ingest"
 	"github.com/argusxdr/argus/internal/kairos"
 	"github.com/argusxdr/argus/internal/metrics"
+	"github.com/argusxdr/argus/internal/storage"
+	"github.com/argusxdr/argus/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 )
 
 // ---------------------------------------------------------------------------
@@ -47,102 +44,22 @@ type testEnv struct {
 	cleanup func()
 }
 
+// setupTestEnv gives the test its own migrated Postgres database and its own
+// Redis logical database. Both are removed when the test ends.
 func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-
-	pgDSN := os.Getenv("TEST_POSTGRES_DSN")
-	if pgDSN == "" {
-		t.Skip("TEST_POSTGRES_DSN not set")
-	}
-	redisDSN := os.Getenv("TEST_REDIS_DSN")
-	if redisDSN == "" {
-		redisDSN = "localhost:6379"
-	}
-
 	ctx := context.Background()
 
-	pool, err := pgxpool.New(ctx, pgDSN)
-	require.NoError(t, err, "connect postgres")
-
-	// Apply all migrations (fresh schema)
-	applyAllMigrations(t, pool)
-
-	rdb := redis.NewClient(&redis.Options{Addr: redisDSN})
-	require.NoError(t, rdb.Ping(ctx).Err(), "connect redis")
+	pg, err := storage.NewPostgres(ctx, testdb.Postgres(t))
+	require.NoError(t, err, "connect and migrate postgres")
 
 	log, _ := zap.NewDevelopment()
 
 	return &testEnv{
-		pool: pool,
-		rdb:  rdb,
-		log:  log,
-		cleanup: func() {
-			dropAllTables(t, pool)
-			pool.Close()
-			_ = rdb.Close()
-		},
-	}
-}
-
-func migrationsDir() string {
-	_, filename, _, _ := runtime.Caller(0)
-	// Go up two levels: internal/detection → internal → project root
-	return filepath.Join(filepath.Dir(filename), "..", "storage", "migrations")
-}
-
-func applyAllMigrations(t *testing.T, pool *pgxpool.Pool) {
-	t.Helper()
-	applyMigrations(t, pool, "up", 999)
-}
-
-func dropAllTables(t *testing.T, pool *pgxpool.Pool) {
-	t.Helper()
-	applyMigrations(t, pool, "down", 999)
-}
-
-func applyMigrations(t *testing.T, pool *pgxpool.Pool, direction string, upTo int) {
-	t.Helper()
-	dir := migrationsDir()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("read migrations dir %s: %v", dir, err)
-	}
-
-	suffix := "." + direction + ".sql"
-	type mf struct {
-		num  int
-		path string
-	}
-	var files []mf
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), suffix) {
-			continue
-		}
-		parts := strings.SplitN(e.Name(), "_", 2)
-		if len(parts) < 2 {
-			continue
-		}
-		n, err := strconv.Atoi(parts[0])
-		if err != nil || n > upTo {
-			continue
-		}
-		files = append(files, mf{num: n, path: filepath.Join(dir, e.Name())})
-	}
-
-	if direction == "down" {
-		sort.Slice(files, func(i, j int) bool { return files[i].num > files[j].num })
-	} else {
-		sort.Slice(files, func(i, j int) bool { return files[i].num < files[j].num })
-	}
-
-	for _, f := range files {
-		sql, err := os.ReadFile(f.path)
-		if err != nil {
-			t.Fatalf("read migration %s: %v", f.path, err)
-		}
-		if _, err := pool.Exec(context.Background(), string(sql)); err != nil {
-			t.Fatalf("exec migration %s: %v", f.path, err)
-		}
+		pool:    pg.Pool,
+		rdb:     testdb.Redis(t),
+		log:     log,
+		cleanup: pg.Close,
 	}
 }
 
@@ -159,7 +76,7 @@ severity: 3
 conditions:
   layer: "7"
   category_prefix: "auth"
-  baseline_deviation_gte: 0.0
+  baseline_deviation_gte: 0.5
 action:
   title: Test Tier2 Alert
   description: Integration test alert
@@ -189,6 +106,8 @@ func makeSignal(traceID, appID, signalID string) *v1.ArgusSignal {
 		Source: &v1.Source{
 			AppId: appID,
 		},
+		// Tier 2 compares this with the rule's threshold
+		Enrichment: &v1.Enrichment{BaselineDeviation: proto.Float32(1)},
 	}
 }
 
@@ -333,19 +252,31 @@ func TestIntegration_SuppressedAt101(t *testing.T) {
 	w.Start(context.Background())
 	defer w.Shutdown()
 
-	for i := 0; i < 101; i++ {
-		sig := makeSignal("tr-suppress", "app-suppress", "sig-suppress-"+strconv.Itoa(i))
-		w.Enqueue(sig)
+	// send enqueues the signals from..to and waits until all are counted
+	send := func(from, to int) (status string) {
+		for i := from; i <= to; i++ {
+			sig := makeSignal("tr-suppress", "app-suppress", "sig-suppress-"+strconv.Itoa(i))
+			sig.Severity = v1.Severity_HIGH // never dropped when the queue of 100 is full
+			w.Enqueue(sig)
+		}
+		require.Eventually(t, func() bool {
+			var count int
+			err := env.pool.QueryRow(context.Background(),
+				`SELECT signal_count, status FROM alerts WHERE rule_id='test-tier2'`).Scan(&count, &status)
+			return err == nil && count == to
+		}, 30*time.Second, 20*time.Millisecond, "signal %d not counted", to)
+		return status
 	}
 
-	// Allow time for all 101 signals to be processed
-	time.Sleep(5 * time.Second)
-
-	var status string
-	err = env.pool.QueryRow(context.Background(),
-		`SELECT status FROM alerts WHERE rule_id='test-tier2'`).Scan(&status)
-	require.NoError(t, err)
-	require.Equal(t, "suppressed", status, "alert should be suppressed after 101 signals")
+	require.Equal(t, "open", send(1, 100), "suppressed too early")
+	send(101, 101)
+	// The status is written after the count
+	require.Eventually(t, func() bool {
+		var status string
+		err := env.pool.QueryRow(context.Background(),
+			`SELECT status FROM alerts WHERE rule_id='test-tier2'`).Scan(&status)
+		return err == nil && status == "suppressed"
+	}, 30*time.Second, 20*time.Millisecond, "alert should be suppressed after 101 signals")
 }
 
 // TestIntegration_KairosUnreachable_FailOpen verifies that when Kairos is unreachable,
@@ -471,6 +402,8 @@ func TestIntegration_TraceIdRequired_Rejects(t *testing.T) {
 		Category: "auth.failure",
 		Severity: v1.Severity_MEDIUM,
 		Source:   &v1.Source{AppId: "app-notrace"},
+		// Over the rule's threshold, so only the missing trace_id stops it
+		Enrichment: &v1.Enrichment{BaselineDeviation: proto.Float32(1)},
 	}
 	w.Enqueue(sig)
 

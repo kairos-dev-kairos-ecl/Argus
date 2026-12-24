@@ -106,7 +106,10 @@ export interface TraceResponse {
 export interface QueryResponse {
   rows: Record<string, any>[]
   cursor?: string
+  /** Number of rows in this response, not of all that the query has */
   total: number
+  /** The query has more rows than the automatic limit let through */
+  truncated: boolean
   execution_time_ms: number
 }
 

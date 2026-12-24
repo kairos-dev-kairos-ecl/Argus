@@ -50,10 +50,13 @@ func TestPipelineFullEndToEnd(t *testing.T) {
 	// Create a valid signal with all required fields
 	now := timestamppb.Now()
 	validSignal := &v1.ArgusSignal{
-		SignalId:  fmt.Sprintf("test-signal-%d", rand.Intn(1000000)),
-		Timestamp: now,
-		Layer:     v1.Layer_L5_OUTPUT_DECODING,
-		TraceId:   "trace-123",
+		SignalId:   fmt.Sprintf("test-signal-%d", rand.Intn(1000000)),
+		Timestamp:  now,
+		Layer:      v1.Layer_L5_OUTPUT_DECODING,
+		TraceId:    "trace-123",
+		Category:   "output",
+		Severity:   v1.Severity_LOW,
+		IngestedAt: now,
 		Source: &v1.Source{
 			AppId:       "test-app",
 			AppVersion:  "1.0.0",
@@ -304,19 +307,26 @@ func TestSmokeTest(t *testing.T) {
 
 	// Process a valid signal
 	signal := &v1.ArgusSignal{
-		SignalId:  "smoke-test-1",
-		Timestamp: timestamppb.Now(),
-		Layer:     v1.Layer_L5_OUTPUT_DECODING,
+		SignalId:   "smoke-test-1",
+		TraceId:    "smoke-trace-1",
+		Timestamp:  timestamppb.Now(),
+		IngestedAt: timestamppb.Now(),
+		Layer:      v1.Layer_L5_OUTPUT_DECODING,
+		Category:   "output",
+		Severity:   v1.Severity_LOW,
 		Source: &v1.Source{
-			AppId: "smoke-test",
+			AppId:       "smoke-test",
+			AppVersion:  "1.0.0",
+			SdkVersion:  "1.2.3",
+			Environment: "test",
+			InstanceId:  "instance-1",
 		},
 	}
 
 	result, err := validator.Process(ctx, signal)
 
 	// Valid signal should pass validation
-	assert.NotNil(t, result, "Valid signal should pass validator")
-	if err == nil {
-		assert.Equal(t, signal.SignalId, result.SignalId)
-	}
+	require.NoError(t, err)
+	require.NotNil(t, result, "Valid signal should pass validator")
+	assert.Equal(t, signal.SignalId, result.SignalId)
 }

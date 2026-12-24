@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -51,14 +50,18 @@ import (
 // QueryHandler implements the query API (GET /v1/signals).
 // STORE-06 requirement: cursor-based pagination for ClickHouse signal queries.
 type QueryHandler struct {
-	ch          *storage.ClickHouse
-	metrics     *metrics.HTTP
-	log         *zap.Logger
-	store       *engine.RuleStore // may be nil if detection engine not wired
-	alertRouter *AlertRouter      // may be nil — alert pipeline disabled
-	authService *AuthService      // may be nil — auth disabled
-	pool        *pgxpool.Pool     // may be nil — PostgreSQL not configured
-	rl          *resilience.RedisRateLimiter // may be nil — rate limiting disabled
+	ch         *storage.ClickHouse
+	querySlots querySlots
+	query      queryRunner // may be nil — POST /api/v1/query disabled
+	// queryRunning tells whether ClickHouse still runs a query that Argus gave up on
+	queryRunning func(ctx context.Context, queryID string) (bool, error)
+	metrics      *metrics.HTTP
+	log          *zap.Logger
+	store        *engine.RuleStore            // may be nil if detection engine not wired
+	alertRouter  *AlertRouter                 // may be nil — alert pipeline disabled
+	authService  *AuthService                 // may be nil — auth disabled
+	pool         *pgxpool.Pool                // may be nil — PostgreSQL not configured
+	rl           *resilience.RedisRateLimiter // may be nil — rate limiting disabled
 }
 
 // NewQueryHandler creates a new QueryHandler.
@@ -70,9 +73,11 @@ func NewQueryHandler(ch *storage.ClickHouse, httpMetrics *metrics.HTTP, log *zap
 		httpMetrics = &metrics.HTTP{}
 	}
 	return &QueryHandler{
-		ch:      ch,
-		metrics: httpMetrics,
-		log:     log,
+		ch:           ch,
+		queryRunning: ch.QueryRunning,
+		querySlots:   querySlots{all: make(chan struct{}, maxConcurrentQueries)},
+		metrics:      httpMetrics,
+		log:          log,
 	}
 }
 
@@ -121,19 +126,24 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 		r.Get("/layers/status", h.handleGetLayerStatus)
 		r.Get("/traces/{traceId}", h.handleGetTrace)
 
-		// Query endpoint (require authentication)
-		// Rate limited (60/60s per user)
+		// Fixed queries for the topology view, and SQL written by users.
+		// Rate limited (60/60s per user, counted separately)
+		overview := r.With(auth.RequirePermission(auth.PermSignalsRead))
+		query := r.With(auth.RequirePermission(auth.PermQueryExecute))
 		if h.rl != nil {
-			queryKeyFn := func(r *http.Request) string {
-				if uid, ok := auth.UserIDFromContext(r.Context()); ok {
-					return "rl:query:" + uid.String()
+			perUser := func(prefix string) func(*http.Request) string {
+				return func(r *http.Request) string {
+					if uid, ok := auth.UserIDFromContext(r.Context()); ok {
+						return prefix + uid.String()
+					}
+					return ""
 				}
-				return ""
 			}
-			r.With(resilience.Limit(h.rl, queryKeyFn, 60, 60*time.Second)).Post("/query", h.handlePostQuery)
-		} else {
-			r.Post("/query", h.handlePostQuery)
+			overview = overview.With(resilience.Limit(h.rl, perUser("rl:overview:"), 60, 60*time.Second))
+			query = query.With(resilience.Limit(h.rl, perUser("rl:query:"), 60, 60*time.Second))
 		}
+		overview.Get("/overview", h.handleGetOverview)
+		query.Post("/query", h.handlePostQuery)
 
 		// Rules
 		r.Route("/rules", func(r chi.Router) {
@@ -210,6 +220,9 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 				r.Post("/challenge", h.handleMFAChallenge)
 			})
 
+			// Change the own password (protected by JWT and CSRF)
+			r.Post("/password", h.handleChangePassword)
+
 			// Session Management (require JWT)
 			r.Route("/sessions", func(r chi.Router) {
 				// List active sessions
@@ -238,6 +251,8 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 			r.Get("/", h.handleListUsers)
 			r.Post("/", h.handleCreateUser)
 			r.Post("/invite", h.handleInviteCreate)
+			r.Patch("/{id}", h.handleUpdateUser)
+			r.Delete("/{id}", h.handleDeleteUser)
 		})
 
 		// Apps (admin only)
@@ -259,9 +274,9 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 
 // QueryResponse is the JSON response for GET /v1/signals.
 type QueryResponse struct {
-	Signals   []*v1.ArgusSignal `json:"signals"`
-	NextCursor string           `json:"next_cursor,omitempty"`
-	TotalHint int64            `json:"total_hint"`
+	Signals    []*v1.ArgusSignal `json:"signals"`
+	NextCursor string            `json:"next_cursor,omitempty"`
+	TotalHint  int64             `json:"total_hint"`
 }
 
 // ErrorResponse is a JSON error response.
@@ -272,14 +287,15 @@ type ErrorResponse struct {
 // handleGetSignals handles GET /v1/signals with cursor pagination.
 //
 // Query parameters:
-//   app_id      string    REQUIRED  Filter by app_id
-//   layer       int       optional  Layer enum (1-10)
-//   category    string    optional  Exact category match
-//   severity    int       optional  Minimum severity (1-5)
-//   start       RFC3339   optional  Timestamp >= start
-//   end         RFC3339   optional  Timestamp <= end
-//   cursor      string    optional  Pagination cursor (base64-encoded)
-//   limit       int       optional  Page size (default 100, max 1000)
+//
+//	app_id      string    REQUIRED  Filter by app_id
+//	layer       int       optional  Layer enum (1-10)
+//	category    string    optional  Exact category match
+//	severity    int       optional  Minimum severity (1-5)
+//	start       RFC3339   optional  Timestamp >= start
+//	end         RFC3339   optional  Timestamp <= end
+//	cursor      string    optional  Pagination cursor (base64-encoded)
+//	limit       int       optional  Page size (default 100, max 1000)
 //
 // Cursor format: base64({last_timestamp_ns}:{last_signal_id})
 // The cursor is opaque to the client — it encodes the last result's timestamp and signal_id
@@ -686,7 +702,7 @@ type Detection struct {
 	DetectionID string  `json:"detection_id"`
 	RuleID      string  `json:"rule_id"`
 	RuleName    string  `json:"rule_name"`
-	SignalID     string  `json:"signal_id"`
+	SignalID    string  `json:"signal_id"`
 	Confidence  float64 `json:"confidence"`
 	Severity    int     `json:"severity"`
 	MatchedAt   string  `json:"matched_at"`
@@ -850,28 +866,28 @@ func scanSignalRow(rows driver.Rows) (*v1.ArgusSignal, error) {
 		piiDetected        uint8
 
 		// Layer contexts (not yet fully implemented in proto, scan and ignore)
-		ctxL1CPU, ctxL1Memory, ctxL1GPU                sql.NullFloat64
-		ctxL2ModelID, ctxL2ModelHash, ctxL2Quantization sql.NullString
+		ctxL1CPU, ctxL1Memory, ctxL1GPU                     sql.NullFloat64
+		ctxL2ModelID, ctxL2ModelHash, ctxL2Quantization     sql.NullString
 		ctxL3InputTokens, ctxL3OutputTokens, ctxL3Truncated sql.NullInt64
-		ctxL4AttentionEntropy, ctxL4KVCacheHitRate      sql.NullFloat64
-		ctxL5MeanLogprob, ctxL5TopLogprob               sql.NullFloat64
-		ctxL5FinishReason                               sql.NullString
-		ctxL6SafetyScore                                sql.NullFloat64
-		ctxL6PolicyViolated, ctxL6ActionTaken           sql.NullString
-		ctxL7QueryText                                  sql.NullString
-		ctxL7RetrievedCount                             sql.NullInt64
-		ctxL7TopScore                                   sql.NullFloat64
-		ctxL7CollectionName                             sql.NullString
-		ctxL8ToolName, ctxL8ToolInputHash               sql.NullString
-		ctxL8AgentStep                                  sql.NullInt64
-		ctxL9Method, ctxL9Path, ctxL9StatusCode         sql.NullString
-		ctxL9LatencyMs                                  sql.NullFloat64
-		ctxL10EventType, ctxL10Component                sql.NullString
+		ctxL4AttentionEntropy, ctxL4KVCacheHitRate          sql.NullFloat64
+		ctxL5MeanLogprob, ctxL5TopLogprob                   sql.NullFloat64
+		ctxL5FinishReason                                   sql.NullString
+		ctxL6SafetyScore                                    sql.NullFloat64
+		ctxL6PolicyViolated, ctxL6ActionTaken               sql.NullString
+		ctxL7QueryText                                      sql.NullString
+		ctxL7RetrievedCount                                 sql.NullInt64
+		ctxL7TopScore                                       sql.NullFloat64
+		ctxL7CollectionName                                 sql.NullString
+		ctxL8ToolName, ctxL8ToolInputHash                   sql.NullString
+		ctxL8AgentStep                                      sql.NullInt64
+		ctxL9Method, ctxL9Path, ctxL9StatusCode             sql.NullString
+		ctxL9LatencyMs                                      sql.NullFloat64
+		ctxL10EventType, ctxL10Component                    sql.NullString
 
 		// Enrichment
-		enrichBaselineDeviation          sql.NullFloat64
+		enrichBaselineDeviation             sql.NullFloat64
 		enrichGeoipCountry, enrichGeoipCity sql.NullString
-		enrichThreatIntelHit             sql.NullInt64
+		enrichThreatIntelHit                sql.NullInt64
 	)
 
 	err := rows.Scan(
@@ -950,23 +966,48 @@ func scanSignalRow(rows driver.Rows) (*v1.ArgusSignal, error) {
 	}
 
 	signal := &v1.ArgusSignal{
-		SignalId:     signalID,
-		TraceId:      traceID,
-		SpanId:       spanID,
-		ParentSpanId: func() *string { if parentSpanID.Valid { return &parentSpanID.String }; return nil }(),
-		Source:       src,
-		Layer:        v1.Layer(layer),
-		Category:     category,
-		Severity:     v1.Severity(severity),
-		Timestamp:    timestamppb.New(timestamp),
-		IngestedAt:   timestamppb.New(ingestedAt),
+		SignalId: signalID,
+		TraceId:  traceID,
+		SpanId:   spanID,
+		ParentSpanId: func() *string {
+			if parentSpanID.Valid {
+				return &parentSpanID.String
+			}
+			return nil
+		}(),
+		Source:         src,
+		Layer:          v1.Layer(layer),
+		Category:       category,
+		Severity:       v1.Severity(severity),
+		Timestamp:      timestamppb.New(timestamp),
+		IngestedAt:     timestamppb.New(ingestedAt),
 		RelatedSignals: relatedSignalsStr,
-		IncidentId:     func() *string { if incidentID.Valid { return &incidentID.String }; return nil }(),
-		SessionId:      func() *string { if sessionID.Valid { return &sessionID.String }; return nil }(),
-		ConversationId: func() *string { if conversationID.Valid { return &conversationID.String }; return nil }(),
-		UserId:         func() *string { if userID.Valid { return &userID.String }; return nil }(),
-		Provider:       prov,
-		Enrichment:     enrich,
+		IncidentId: func() *string {
+			if incidentID.Valid {
+				return &incidentID.String
+			}
+			return nil
+		}(),
+		SessionId: func() *string {
+			if sessionID.Valid {
+				return &sessionID.String
+			}
+			return nil
+		}(),
+		ConversationId: func() *string {
+			if conversationID.Valid {
+				return &conversationID.String
+			}
+			return nil
+		}(),
+		UserId: func() *string {
+			if userID.Valid {
+				return &userID.String
+			}
+			return nil
+		}(),
+		Provider:           prov,
+		Enrichment:         enrich,
 		DataClassification: v1.DataClassification(dataClassification),
 		RetentionPolicy:    retentionPolicy,
 		PiiDetected:        piiDetected != 0,
@@ -983,133 +1024,6 @@ func scanSignalRow(rows driver.Rows) (*v1.ArgusSignal, error) {
 	// Scanned values: ctxL1-L10 fields above
 
 	return signal, nil
-}
-
-// QueryRequest is the JSON body for POST /api/v1/query.
-type QueryRequest struct {
-	SQL   string `json:"sql"`
-	Limit int    `json:"limit"` // default 1000, max 5000
-}
-
-// QueryResultResponse is the JSON response for POST /api/v1/query.
-type QueryResultResponse struct {
-	Rows            []map[string]interface{} `json:"rows"`
-	Total           int                      `json:"total"`
-	ExecutionTimeMs int64                    `json:"execution_time_ms"`
-}
-
-// ddlPatterns lists forbidden SQL statement prefixes (DDL and mutating DML).
-var ddlPatterns = []string{
-	"DROP", "DELETE", "INSERT", "UPDATE", "ALTER", "TRUNCATE",
-	"CREATE", "REPLACE", "RENAME", "OPTIMIZE", "SYSTEM",
-}
-
-// handlePostQuery handles POST /api/v1/query.
-// Executes a read-only SQL query against ClickHouse with safety checks.
-func (h *QueryHandler) handlePostQuery(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	// Parse and validate request first (before storage check)
-	var req QueryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "invalid JSON body"})
-		return
-	}
-	if req.SQL == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "sql is required"})
-		return
-	}
-
-	// Safety: block DDL and mutating statements (before storage availability check)
-	sqlUpper := strings.ToUpper(strings.TrimSpace(req.SQL))
-	for _, pattern := range ddlPatterns {
-		if strings.HasPrefix(sqlUpper, pattern) {
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(ErrorResponse{
-				Error: fmt.Sprintf("DDL and mutating statements are not allowed: %s", pattern),
-			})
-			return
-		}
-	}
-
-	// Storage availability check (after request validation)
-	if h.ch == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "storage unavailable"})
-		return
-	}
-
-	// Enforce row limit
-	limit := req.Limit
-	if limit <= 0 || limit > 5000 {
-		limit = 1000
-	}
-	if !strings.Contains(sqlUpper, "LIMIT") {
-		req.SQL = fmt.Sprintf("%s LIMIT %d", req.SQL, limit)
-	}
-
-	startTime := time.Now()
-
-	// Execute with 30s timeout
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-
-	rows, err := h.ch.Conn().Query(ctx, req.SQL)
-	if err != nil {
-		h.log.Warn("user query failed", zap.String("sql", req.SQL), zap.Error(err))
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: err.Error()})
-		return
-	}
-	defer rows.Close()
-
-	// Get column names
-	colTypes := rows.ColumnTypes()
-	columns := make([]string, len(colTypes))
-	for i, ct := range colTypes {
-		columns[i] = ct.Name()
-	}
-
-	// Scan all rows into map[string]interface{} objects.
-	// ClickHouse Go v2 native driver requires concrete typed destinations — scanning
-	// into *interface{} fails silently. Use reflect to allocate the correct type per column.
-	var resultRows []map[string]interface{}
-	for rows.Next() {
-		// Allocate a typed pointer for each column using its ScanType (from driver metadata).
-		ptrs := make([]interface{}, len(colTypes))
-		for i, ct := range colTypes {
-			ptrs[i] = reflect.New(ct.ScanType()).Interface()
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			h.log.Warn("query row scan failed", zap.Error(err))
-			continue
-		}
-		row := make(map[string]interface{}, len(columns))
-		for i, col := range columns {
-			// Dereference the pointer to get the concrete value.
-			row[col] = reflect.ValueOf(ptrs[i]).Elem().Interface()
-		}
-		resultRows = append(resultRows, row)
-	}
-	if err := rows.Err(); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: "scan error: " + err.Error()})
-		return
-	}
-
-	if resultRows == nil {
-		resultRows = []map[string]interface{}{}
-	}
-
-	execMs := time.Since(startTime).Milliseconds()
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(QueryResultResponse{
-		Rows:            resultRows,
-		Total:           len(resultRows),
-		ExecutionTimeMs: execMs,
-	})
 }
 
 // buildSignalQuery constructs a ClickHouse query for signals using named parameters

@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
@@ -41,48 +45,153 @@ var apiCmd = &cobra.Command{
 	Use:   "api",
 	Short: "Start the Argus query API only",
 	Long:  `Start the Argus query API (GET /v1/signals) without ingest receivers.`,
-	RunE:  runAPI,
+}
+
+// apiFlags maps settings to the flags of argus api. See bindFlags.
+var apiFlags = map[string]string{
+	"server.http.addr":        "http-addr",
+	"database.clickhouse.dsn": "clickhouse-dsn",
+	"database.postgres.dsn":   "postgres-dsn",
+	"detection.rules_dir":     "rules-dir",
+	"redis.addr":              "redis-addr",
+	"logging.dev":             "dev",
+	"kairos.endpoint":         "kairos-endpoint",
+	"kairos.timeout":          "kairos-timeout",
 }
 
 func init() {
+	// Not in the declaration: runAPI refers to the command
+	apiCmd.RunE = runAPI
 	rootCmd.AddCommand(apiCmd)
 
 	// HTTP server flags
 	apiCmd.Flags().String("http-addr", "localhost:8080", "HTTP server address")
 	viper.BindEnv("server.http.addr", "ARGUS_SERVER_HTTP_ADDR")
-	viper.BindPFlag("server.http.addr", apiCmd.Flags().Lookup("http-addr"))
 
 	// Database flags
 	apiCmd.Flags().String("clickhouse-dsn", "localhost:9000", "ClickHouse address (host:port)")
 	viper.BindEnv("database.clickhouse.dsn", "ARGUS_DATABASE_CLICKHOUSE_DSN")
-	viper.BindPFlag("database.clickhouse.dsn", apiCmd.Flags().Lookup("clickhouse-dsn"))
-	apiCmd.Flags().String("postgres-dsn", "", "PostgreSQL DSN (optional, enables alert persistence)")
+	// No flag: it holds a password, and other users can see a process's arguments
+	viper.BindEnv("database.clickhouse.query_dsn", "ARGUS_DATABASE_CLICKHOUSE_QUERY_DSN")
+	apiCmd.Flags().String("postgres-dsn", "", "PostgreSQL DSN (required)")
 	viper.BindEnv("database.postgres.dsn", "ARGUS_DATABASE_POSTGRES_DSN")
-	viper.BindPFlag("database.postgres.dsn", apiCmd.Flags().Lookup("postgres-dsn"))
+	viper.BindEnv("database.postgres.retry_for", "ARGUS_DATABASE_POSTGRES_RETRY_FOR")
+	viper.SetDefault("database.postgres.retry_for", time.Minute)
+
+	// Where the server keeps the keys it creates. Without a default here the
+	// user's home directory is used: see defaultDataDir.
+	viper.BindEnv("server.data_dir", "ARGUS_SERVER_DATA_DIR")
+
+	// Limits of a login
+	viper.BindEnv("auth.session.idle_timeout", "ARGUS_AUTH_SESSION_IDLE_TIMEOUT")
+	viper.SetDefault("auth.session.idle_timeout", auth.DefaultSessionIdle)
+	viper.BindEnv("auth.session.max_lifetime", "ARGUS_AUTH_SESSION_MAX_LIFETIME")
+	viper.SetDefault("auth.session.max_lifetime", auth.DefaultSessionLifetime)
+
+	// Asked about new passwords. Can be a mirror, where the service is out of reach
+	viper.BindEnv("auth.breach_check.url", "ARGUS_AUTH_BREACH_CHECK_URL")
+	viper.SetDefault("auth.breach_check.url", auth.DefaultBreachCheckURL)
+
 	apiCmd.Flags().String("rules-dir", "internal/rules/built-in", "Directory containing built-in YAML rules")
 	viper.BindEnv("detection.rules_dir", "ARGUS_DETECTION_RULES_DIR")
-	viper.BindPFlag("detection.rules_dir", apiCmd.Flags().Lookup("rules-dir"))
 	apiCmd.Flags().String("redis-addr", "localhost:6379", "Redis address (host:port)")
 	viper.BindEnv("redis.addr", "ARGUS_REDIS_ADDR")
-	viper.BindPFlag("redis.addr", apiCmd.Flags().Lookup("redis-addr"))
 
 	// Logging flags
 	apiCmd.Flags().Bool("dev", false, "Enable development logging (more verbose)")
-	viper.BindPFlag("logging.dev", apiCmd.Flags().Lookup("dev"))
 
 	// Kairos flags (optional — leave empty to disable)
 	apiCmd.Flags().String("kairos-endpoint", "", "Kairos policy engine endpoint (empty = disabled)")
 	viper.BindEnv("kairos.endpoint", "ARGUS_KAIROS_ENDPOINT")
-	viper.BindPFlag("kairos.endpoint", apiCmd.Flags().Lookup("kairos-endpoint"))
 	apiCmd.Flags().Duration("kairos-timeout", 500*time.Millisecond, "Kairos evaluation timeout")
 	viper.BindEnv("kairos.timeout", "ARGUS_KAIROS_TIMEOUT")
-	viper.BindPFlag("kairos.timeout", apiCmd.Flags().Lookup("kairos-timeout"))
+}
+
+// defaultDataDir returns "" if the user has no home directory.
+func defaultDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".argus", "data")
+}
+
+// loadKeys returns the keys that sign tokens and encrypt MFA secrets. The server
+// must not run without them, or with others than last time.
+func loadKeys(log *zap.Logger) (*rsa.PrivateKey, string, error) {
+	// ARGUS_SECRETS_FILE, or ./argus.key if it is there
+	secretsFile := os.Getenv("ARGUS_SECRETS_FILE")
+	if secretsFile == "" {
+		if _, err := os.Stat("./argus.key"); err == nil {
+			secretsFile = "./argus.key"
+		}
+	}
+	if secretsFile != "" {
+		if _, err := os.Stat(secretsFile); err != nil {
+			return nil, "", fmt.Errorf("secrets file: %w", err)
+		}
+		store, err := secrets.NewStore(secretsFile, nil)
+		if err != nil {
+			return nil, "", fmt.Errorf("secrets file %s: %w", secretsFile, err)
+		}
+		secrets.SetStore(store)
+		log.Info("secrets store initialized", zap.String("file", secretsFile))
+	}
+
+	dataDir := viper.GetString("server.data_dir")
+	if dataDir == "" {
+		dataDir = defaultDataDir()
+	}
+	keys, err := secrets.Bootstrap(dataDir)
+	if err != nil {
+		return nil, "", err
+	}
+	log.Info("keys loaded; those not configured are kept in the data directory, include it in backups",
+		zap.String("data_dir", dataDir))
+	for _, path := range keys.Created {
+		log.Warn("created a new key. If this server had one before, its data directory was lost: "+
+			"everybody has to log in again, and users with MFA cannot log in without the old key",
+			zap.String("file", path))
+	}
+	private, err := secrets.ParseRSAPrivateKey(keys.JWTPrivatePEM)
+	return private, keys.MFAKey, err
+}
+
+// newBreachChecker returns the configured checker for new passwords.
+func newBreachChecker(log *zap.Logger) (auth.BreachChecker, error) {
+	rangeURL := viper.GetString("auth.breach_check.url")
+	checker, err := auth.NewPwnedPasswords(rangeURL, log)
+	if err != nil {
+		return nil, fmt.Errorf("auth.breach_check.url: %w", err)
+	}
+	// Only the host: the rest of the URL can have a password in it
+	if u, err := url.Parse(rangeURL); err == nil && rangeURL != auth.DefaultBreachCheckURL {
+		log.Info("new passwords are checked by another breach service than the default", zap.String("host", u.Host))
+	}
+	return checker, nil
+}
+
+// sessionLimits returns the configured limits of a login.
+func sessionLimits() (idle, lifetime time.Duration, err error) {
+	idle = viper.GetDuration("auth.session.idle_timeout")
+	lifetime = viper.GetDuration("auth.session.max_lifetime")
+	// The time of last use is recorded with a delay of up to 90 seconds
+	if idle < 5*time.Minute {
+		return 0, 0, fmt.Errorf("auth.session.idle_timeout must be a duration of at least 5m, such as 12h")
+	}
+	if lifetime < idle {
+		return 0, 0, fmt.Errorf("auth.session.max_lifetime must be a duration of at least auth.session.idle_timeout, such as 168h")
+	}
+	return idle, lifetime, nil
 }
 
 // runAPI starts the Argus query API subsystem only.
+// It does not start without its keys and PostgreSQL, which authentication needs.
 // Per P3 (Graceful Degradation): starts even when ClickHouse is unavailable.
 // Queries return 503 when storage is down; health endpoint reports degraded state.
 func runAPI(cmd *cobra.Command, args []string) error {
+	cmd.SilenceUsage = true     // an error from here on is not about the arguments
+	bindFlags(apiCmd, apiFlags) // cmd can be another that runs this, without the flags
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -93,25 +202,57 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	}
 	defer log.Sync()
 
-	// Initialize secrets store (optional but preferred)
-	// If ARGUS_SECRETS_FILE is set or ./argus.key exists, load it.
-	// Otherwise fall back to env-var-only mode.
-	secretsFile := os.Getenv("ARGUS_SECRETS_FILE")
-	if secretsFile == "" {
-		if _, err := os.Stat("./argus.key"); err == nil {
-			secretsFile = "./argus.key"
-		}
-	}
-	if secretsFile != "" {
-		if store, err := secrets.NewStore(secretsFile, nil); err == nil {
-			secrets.SetStore(store)
-			log.Info("secrets store initialized", zap.String("file", secretsFile))
-		} else {
-			log.Warn("secrets file configured but unloadable; falling back to env vars", zap.Error(err))
-		}
-	}
-
 	log.Info("starting Argus query API subsystem")
+
+	// First what the server cannot run without. No port is open yet, so it never
+	// answers a request that it cannot authenticate.
+	jwtKey, mfaKey, err := loadKeys(log)
+	if err != nil {
+		return err
+	}
+	idle, lifetime, err := sessionLimits()
+	if err != nil {
+		return err
+	}
+	breached, err := newBreachChecker(log)
+	if err != nil {
+		return err
+	}
+	pgDSN := viper.GetString("database.postgres.dsn")
+	if pgDSN == "" {
+		return errors.New("database.postgres.dsn (ARGUS_DATABASE_POSTGRES_DSN) is not set")
+	}
+	retryFor := viper.GetDuration("database.postgres.retry_for")
+	if retryFor < time.Second {
+		return errors.New("database.postgres.retry_for must be a duration of at least 1s, such as 60s")
+	}
+	pg, err := storage.ConnectPostgres(ctx, pgDSN, retryFor, log)
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+	pgPool := pg.Pool
+	log.Info("PostgreSQL connected, migrations up to date")
+
+	userStore := auth.NewPgUserStore(pgPool)
+	userSvc := auth.NewUserService(userStore, breached)
+	mfaSvc, err := auth.NewMFAService(auth.NewPgMFAStore(pgPool), userSvc, mfaKey)
+	if err != nil {
+		return fmt.Errorf("MFA: %w", err)
+	}
+	apiKeyStore := auth.NewPgAPIKeyStore(pgPool)
+	sessionStore := auth.NewPgSessionStore(pgPool, idle)
+	sessions := auth.NewSessionChecker(sessionStore, userStore, auth.SessionCacheTTL)
+	authSvc := &ingest.AuthService{
+		UserSvc:     userSvc,
+		UserStore:   userStore,
+		MFA:         mfaSvc,
+		SessionMgr:  auth.NewSessionManager(sessionStore, sessions, lifetime),
+		Sessions:    sessions,
+		TokenMgr:    auth.NewTokenManager(auth.TokenConfig{PrivateKey: jwtKey, PublicKey: &jwtKey.PublicKey}),
+		AuditLog:    auth.NewAuditLogger(auth.NewPgAuditStore(pgPool)),
+		APIKeyStore: apiKeyStore,
+	}
 
 	// Connect to ClickHouse — non-fatal (P3: graceful degradation)
 	chDSN := viper.GetString("database.clickhouse.dsn")
@@ -128,69 +269,25 @@ func runAPI(cmd *cobra.Command, args []string) error {
 		log.Info("ClickHouse connected")
 	}
 
-	// Connect to PostgreSQL (optional but needed for auth)
-	pgDSN := viper.GetString("database.postgres.dsn")
-	var pg *storage.Postgres
-	var pgPool *pgxpool.Pool
-	if pgDSN != "" {
-		pg, err = storage.NewPostgres(ctx, pgDSN)
-		if err != nil {
-			log.Warn("PostgreSQL unavailable - detection alerts and auth will not persist", zap.Error(err))
-		} else {
-			defer pg.Close()
-			log.Info("PostgreSQL connected")
-
-			// Get the pool for migrations
-			pgPool = pg.Pool
-
-			// Run pending migrations so all tables exist before the server
-			// starts accepting requests. Safe to call on every startup (idempotent).
-			if migrateErr := storage.MigrateDB(ctx, pgPool, pgDSN, log); migrateErr != nil {
-				log.Warn("database migration failed — some features may be unavailable",
-					zap.Error(migrateErr))
-			} else {
-				log.Info("database migrations up to date")
-			}
-		}
-	}
-
-	// Auth subsystem (requires PostgreSQL)
-	var authSvc *ingest.AuthService
-	if pgPool != nil {
-		privateKey, publicKey, keyErr := auth.LoadOrGenerateRSAKey()
-		if keyErr != nil {
-			log.Warn("failed to load/generate JWT key — auth disabled", zap.Error(keyErr))
-		} else {
-			userStore := auth.NewPgUserStore(pgPool)
-			sessionStore := auth.NewPgSessionStore(pgPool)
-			auditStore := auth.NewPgAuditStore(pgPool)
-			auditLogger := auth.NewAuditLogger(auditStore)
-			userSvc := auth.NewUserService(userStore)
-			apiKeyStore := auth.NewPgAPIKeyStore(pgPool)
-			tokenMgr := auth.NewTokenManager(auth.TokenConfig{
-				PrivateKey: privateKey,
-				PublicKey:  publicKey,
-			})
-			sessionMgr := auth.NewSessionManager(sessionStore, 0)
-			authSvc = &ingest.AuthService{
-				UserSvc:      userSvc,
-				UserStore:    userStore,
-				SessionMgr:   sessionMgr,
-				TokenMgr:     tokenMgr,
-				AuditLog:     auditLogger,
-				SessionStore: sessionStore,
-				APIKeyStore:  apiKeyStore,
-			}
-			log.Info("auth subsystem initialized")
-		}
-	}
-
 	// Register metrics
 	reg := prometheus.NewRegistry()
 	httpMetrics := metrics.NewHTTP(reg)
 
 	// Create query handler
 	queryHandler := ingest.NewQueryHandler(ch, httpMetrics, log)
+	if queryDSN := viper.GetString("database.clickhouse.query_dsn"); queryDSN == "" {
+		log.Info("database.clickhouse.query_dsn not set; POST /api/v1/query will return 503")
+	} else if queryClient, err := storage.NewQueryClient(queryDSN); err != nil {
+		log.Warn("SQL query endpoint disabled", zap.Error(err))
+	} else {
+		defer queryClient.Close()
+		queryHandler.SetQueryClient(queryClient)
+		if _, err := queryClient.Query(ctx, "SELECT 1"); err != nil {
+			log.Warn("SQL query endpoint does not work yet; every request tries again", zap.Error(err))
+		} else {
+			log.Info("SQL query endpoint enabled")
+		}
+	}
 	ruleStore := engine.NewRuleStore()
 	rulesDir := viper.GetString("detection.rules_dir")
 	if rulesDir == "" {
@@ -206,10 +303,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	}
 	queryHandler.SetRuleStore(ruleStore)
 
-	// Wire auth service if initialized
-	if authSvc != nil {
-		queryHandler.SetAuthService(authSvc)
-	}
+	queryHandler.SetAuthService(authSvc)
 
 	// Notification adapter registry
 	adapterRegistry := notify.NewAdapterRegistry(log)
@@ -233,17 +327,12 @@ func runAPI(cmd *cobra.Command, args []string) error {
 		}()
 	}
 
-	// Routing engine (requires PostgreSQL)
-	var routingEngine *notify.RoutingEngine
-	if pgPool != nil {
-		routingEngine, err = notify.NewRoutingEngine(pgPool, log)
-		if err != nil {
-			log.Warn("routing engine unavailable", zap.Error(err))
-			err = nil // non-fatal
-		} else {
-			routingEngine.Start()
-			defer routingEngine.Stop()
-		}
+	routingEngine, err := notify.NewRoutingEngine(pgPool, log)
+	if err != nil {
+		log.Warn("routing engine unavailable", zap.Error(err)) // non-fatal
+	} else {
+		routingEngine.Start()
+		defer routingEngine.Stop()
 	}
 
 	// Redis client for dedup + incident correlation
@@ -263,9 +352,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	// Alert router: replaces PgAlertWriter — owns dedup, persist, route, dispatch
 	alertRouter := ingest.NewAlertRouter(pgPool, redisClient, routingEngine, alertDispatcher, log)
 	queryHandler.SetAlertRouter(alertRouter)
-	if pgPool != nil {
-		queryHandler.SetPool(pgPool)
-	}
+	queryHandler.SetPool(pgPool)
 
 	// ── Detection engine wiring ──────────────────────────────────────────────
 	// Construct the detection engine from the already-seeded ruleStore.
@@ -306,13 +393,8 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	defer asyncWorker.Shutdown()
 
 	// DB-backed rule hot-reload (polls every 45s, short-circuits on unchanged version).
-	// Only active when PostgreSQL is available; falls back to static YAML rules otherwise.
-	if pgPool != nil {
-		ruleReloader := loader.New(pgPool, ruleStore, 45*time.Second, log)
-		go ruleReloader.Run(ctx)
-	} else {
-		log.Warn("PostgreSQL unavailable — DB rule hot-reload disabled; using static YAML rules only")
-	}
+	ruleReloader := loader.New(pgPool, ruleStore, 45*time.Second, log)
+	go ruleReloader.Run(ctx)
 
 	// Circuit breaker evaluation loop (5s cadence per D-19).
 	go func() {
@@ -365,37 +447,32 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	})
 
 	// Auth middleware on protected routes
-	if authSvc != nil {
-		r.Use(func(next http.Handler) http.Handler {
-			return auth.AuthMiddleware(auth.MiddlewareConfig{
-				TokenManager: authSvc.TokenMgr,
-				SessionStore: authSvc.SessionStore,
-				AuditLogger:  authSvc.AuditLog,
-				Logger:       log,
-				ExcludedPaths: map[string]bool{
-					// Health and observability (always public)
-					"/health":    true,
-					"/metrics":   true,
-					// Setup status check + setup endpoint (public until first admin created)
-					"/api/v1/setup/status": true,
-					"/api/v1/setup":        true,
-					// Unauthenticated auth entry points
-					"/api/v1/auth/login":        true,
-					"/api/v1/auth/refresh":      true,
-					"/api/v1/auth/mfa/challenge": true,
-					"/api/v1/auth/csrf-token":   true,
-					// Signal ingest (protected by API key, not JWT)
-					"/v1/signals":        true,
-					"/v1/signals/stream": true,
-					"/v1/schema/signals": true,
-				},
-				// Invite routes have path parameters — use prefix exclusion
-				ExcludedPrefixes: []string{
-					"/api/v1/invite/",
-				},
-			})(next)
-		})
-	}
+	r.Use(auth.AuthMiddleware(auth.MiddlewareConfig{
+		TokenManager: authSvc.TokenMgr,
+		Sessions:     authSvc.Sessions,
+		Logger:       log,
+		ExcludedPaths: map[string]bool{
+			// Health and observability (always public)
+			"/health":  true,
+			"/metrics": true,
+			// Setup status check + setup endpoint (public until first admin created)
+			"/api/v1/setup/status": true,
+			"/api/v1/setup":        true,
+			// Unauthenticated auth entry points
+			"/api/v1/auth/login":         true,
+			"/api/v1/auth/refresh":       true,
+			"/api/v1/auth/mfa/challenge": true,
+			"/api/v1/auth/csrf-token":    true,
+			// Signal ingest (protected by API key, not JWT)
+			"/v1/signals":        true,
+			"/v1/signals/stream": true,
+			"/v1/schema/signals": true,
+		},
+		// Invite routes have path parameters — use prefix exclusion
+		ExcludedPrefixes: []string{
+			"/api/v1/invite/",
+		},
+	}))
 
 	// Health endpoint — always available, reports component status
 	r.Get("/health", makeHealthHandler(ch, pgPool, redisClient, log))
@@ -420,7 +497,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	wsHandler.RegisterRoutes(r)
 
 	// HTTP Signal Ingest Receiver (add to query API for full functionality)
-	if pg != nil && ch != nil {
+	if ch != nil {
 		// Create ingest-specific metrics registry
 		ingestReg := prometheus.NewRegistry()
 		ingestMetrics := metrics.NewIngest(ingestReg)
@@ -466,30 +543,25 @@ func runAPI(cmd *cobra.Command, args []string) error {
 		// Create HTTP receiver for signal ingest
 		httpReceiver := ingest.NewHTTPReceiver(queue, authValidator, ingestMetrics, broadcaster, log)
 
-		// Create API key store for signal ingest protection
-		var apiKeyStore auth.ApiKeyStore
-		if pgPool != nil {
-			apiKeyStore = auth.NewPgAPIKeyStore(pgPool)
-			httpReceiver.SetAPIKeyStore(apiKeyStore)
+		httpReceiver.SetAPIKeyStore(apiKeyStore)
 
-			// Create token bucket rate limiter for signal ingest (per API key)
-			ingestLimiter := resilience.NewAPIKeyTokenBucketLimiter(10000, 100)
+		// Create token bucket rate limiter for signal ingest (per API key)
+		ingestLimiter := resilience.NewAPIKeyTokenBucketLimiter(10000, 100)
 
-			// Mount API key middleware on signal ingest endpoints
-			// Routes requiring signals:write scope
-			r.Route("/v1", func(r chi.Router) {
-				r.Group(func(r chi.Router) {
-					r.Use(auth.APIKeyMiddleware(apiKeyStore, "signals:write"))
-					r.Use(ingestLimiter.Middleware()) // Rate limit after auth
-					r.Post("/signals", httpReceiver.HandlePostSignals)
-				})
-				// Route requiring signals:read scope
-				r.Group(func(r chi.Router) {
-					r.Use(auth.APIKeyMiddleware(apiKeyStore, "signals:read"))
-					r.Get("/schema/signals", queryHandler.HandleGetSignalSchema)
-				})
+		// Mount API key middleware on signal ingest endpoints
+		// Routes requiring signals:write scope
+		r.Route("/v1", func(r chi.Router) {
+			r.Group(func(r chi.Router) {
+				r.Use(auth.APIKeyMiddleware(apiKeyStore, "signals:write"))
+				r.Use(ingestLimiter.Middleware()) // Rate limit after auth
+				r.Post("/signals", httpReceiver.HandlePostSignals)
 			})
-		}
+			// Route requiring signals:read scope
+			r.Group(func(r chi.Router) {
+				r.Use(auth.APIKeyMiddleware(apiKeyStore, "signals:read"))
+				r.Get("/schema/signals", queryHandler.HandleGetSignalSchema)
+			})
+		})
 
 		// Register HTTP receiver routes (skips /v1/signals if apiKeyStore is set)
 		httpReceiver.RegisterRoutes(r)

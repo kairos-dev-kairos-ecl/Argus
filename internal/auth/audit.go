@@ -21,12 +21,13 @@ const (
 	ActionUserUpdate       = "user_update"
 	ActionUserDelete       = "user_delete"
 	ActionPasswordReset    = "password_reset"
+	ActionPasswordChange   = "password_change"
 	ActionRuleCreate       = "rule_create"
 	ActionRuleUpdate       = "rule_update"
 	ActionRuleDelete       = "rule_delete"
 	ActionConfigUpdate     = "config_update"
 	ActionAlertAcknowledge = "alert_acknowledge"
-	ActionPermissionDenied  = "permission_denied"
+	ActionPermissionDenied = "permission_denied"
 )
 
 // AuditLogEntry represents a single audit log entry
@@ -124,8 +125,8 @@ func (al *AuditLogger) LogTokenRefresh(ctx context.Context, userID uuid.UUID) er
 // LogUserCreated logs user creation
 func (al *AuditLogger) LogUserCreated(ctx context.Context, userID, creatorID uuid.UUID, email string) error {
 	return al.LogAction(ctx, ActionUserCreate, "user", map[string]interface{}{
-		"user_id": userID.String(),
-		"email":   email,
+		"user_id":    userID.String(),
+		"email":      email,
 		"created_by": creatorID.String(),
 	})
 }
@@ -145,6 +146,13 @@ func (al *AuditLogger) LogUserDeleted(ctx context.Context, userID uuid.UUID) err
 	})
 }
 
+// LogPasswordChange logs that a user changed their own password
+func (al *AuditLogger) LogPasswordChange(ctx context.Context, userID uuid.UUID) error {
+	return al.LogAction(ctx, ActionPasswordChange, "user", map[string]interface{}{
+		"user_id": userID.String(),
+	})
+}
+
 // LogPasswordReset logs password reset
 func (al *AuditLogger) LogPasswordReset(ctx context.Context, userID uuid.UUID) error {
 	return al.LogAction(ctx, ActionPasswordReset, "user", map[string]interface{}{
@@ -156,7 +164,7 @@ func (al *AuditLogger) LogPasswordReset(ctx context.Context, userID uuid.UUID) e
 func (al *AuditLogger) LogPermissionDenied(ctx context.Context, userID uuid.UUID, action, resource string) error {
 	return al.LogAction(ctx, ActionPermissionDenied, resource, map[string]interface{}{
 		"user_id": userID.String(),
-		"action": action,
+		"action":  action,
 	})
 }
 

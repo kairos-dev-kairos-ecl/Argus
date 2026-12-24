@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -24,51 +24,28 @@ type contextKey string
 
 const claimsKey contextKey = "argus_claims"
 
+// SessionValidator checks the session of an access token, as SessionChecker does.
+type SessionValidator interface {
+	// Check returns nil for a valid session. An error that matches
+	// ErrSessionInvalid is answered with 401 and any other with 503.
+	Check(ctx context.Context, sessionID, userID string) error
+}
+
 // MiddlewareConfig holds configuration for auth middleware
 type MiddlewareConfig struct {
-	TokenManager        *TokenManager
-	AuditLogger         *AuditLogger
-	SessionStore        SessionStore
-	RefreshURL          string
-	Logger              *zap.Logger
-	ExcludedPaths       map[string]bool
-	ExcludedPrefixes    []string // path prefix exclusions for parameterised routes
-	AllowRefreshOnly    bool
+	TokenManager     *TokenManager
+	Sessions         SessionValidator // required
+	Logger           *zap.Logger
+	ExcludedPaths    map[string]bool
+	ExcludedPrefixes []string // path prefix exclusions for parameterised routes
 }
 
-// SessionStore defines the interface for session persistence
-type SessionStore interface {
-	// GetSessionByUserID retrieves all valid sessions for a user
-	GetSessionByUserID(ctx context.Context, userID string) ([]Session, error)
-	// GetSessionByHash retrieves a session by its refresh token hash
-	GetSessionByHash(ctx context.Context, hash string) (*Session, error)
-	// RevokeSession marks a session as revoked
-	RevokeSession(ctx context.Context, sessionID string) error
-	// CheckTokenRevocation checks if a token hash is revoked
-	CheckTokenRevocation(ctx context.Context, tokenHash string) (bool, error)
-	// CreateSession inserts a new session
-	CreateSession(ctx context.Context, sess *Session) error
-	// UpdateSessionHash updates the refresh token hash (rotation)
-	UpdateSessionHash(ctx context.Context, sessionID, newHash string) error
-	// RevokeTokenHash adds a token hash to the revocation list
-	RevokeTokenHash(ctx context.Context, tokenHash string, expiresAt time.Time) error
-}
-
-// Session represents a user session
-type Session struct {
-	ID               string
-	UserID           string
-	RefreshTokenHash string
-	UserAgent        string
-	IPAddress        string
-	CreatedAt        int64
-	ExpiresAt        int64
-	RevokedAt        *int64
-	LastUsedAt       int64
-}
-
-// AuthMiddleware validates JWT tokens in HTTP requests
+// AuthMiddleware validates JWT tokens, and the sessions they belong to, in HTTP
+// requests. It panics if it is given nothing to check them with.
 func AuthMiddleware(cfg MiddlewareConfig) func(next http.Handler) http.Handler {
+	if cfg.TokenManager == nil || cfg.Sessions == nil {
+		panic("auth: AuthMiddleware needs a TokenManager and Sessions")
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Check if path is excluded (exact match)
@@ -102,62 +79,6 @@ func AuthMiddleware(cfg MiddlewareConfig) func(next http.Handler) http.Handler {
 			// Verify token
 			claims, err := cfg.TokenManager.VerifyAccessToken(tokenString)
 			if err != nil {
-				// Token might be expired but valid signature
-				if claims != nil && cfg.TokenManager.IsTokenExpired(claims) && cfg.SessionStore != nil {
-					// Try to refresh silently
-					if cfg.Logger != nil {
-						cfg.Logger.Debug("access token expired, attempting refresh",
-							zap.String("user_id", claims.UserID.String()))
-					}
-					// Check if refresh cookie exists
-					refreshToken, err := r.Cookie("refresh_token")
-					if err == nil && refreshToken.Value != "" {
-						// Verify refresh token exists in database
-						session, err := cfg.SessionStore.GetSessionByHash(r.Context(), hashToken(refreshToken.Value))
-						if err == nil && session != nil && session.ExpiresAt > currentUnixTime() {
-							// Refresh token is valid
-							// Issue new tokens
-							newAccessToken, err := cfg.TokenManager.IssueAccessToken(
-								claims.UserID,
-								claims.Email,
-								claims.DisplayName,
-								claims.Role,
-								claims.Permissions,
-							)
-							if err == nil {
-								// Set new access token in header for this request
-								r.Header.Set("Authorization", BearerScheme+" "+newAccessToken)
-								// Set new refresh token cookie
-								newRefreshToken := cfg.TokenManager.IssueRefreshToken()
-								http.SetCookie(w, &http.Cookie{
-									Name:     "refresh_token",
-									Value:    newRefreshToken,
-									Path:     "/",
-									HttpOnly: true,
-									Secure:   true,
-									SameSite: http.SameSiteLaxMode,
-									MaxAge:   int(cfg.TokenManager.config.RefreshTokenTTL.Seconds()),
-								})
-
-								// Log token refresh
-								if cfg.AuditLogger != nil {
-									cfg.AuditLogger.LogAction(r.Context(), "token_refresh", "session", map[string]interface{}{
-										"user_id": claims.UserID.String(),
-									})
-								}
-
-								// Update context with new claims and continue
-								ctx := context.WithValue(r.Context(), ContextKeyUser, claims)
-								// Also add to the new claimsKey for context extractors
-								ctx = context.WithValue(ctx, claimsKey, claims)
-								next.ServeHTTP(w, r.WithContext(ctx))
-								return
-							}
-						}
-					}
-				}
-
-				// Token invalid or refresh failed
 				if cfg.Logger != nil {
 					cfg.Logger.Debug("token verification failed", zap.Error(err))
 				}
@@ -165,21 +86,17 @@ func AuthMiddleware(cfg MiddlewareConfig) func(next http.Handler) http.Handler {
 				return
 			}
 
-			// Verify token is not revoked
-			if cfg.SessionStore != nil {
-				tokenHash := hashToken(tokenString)
-				isRevoked, err := cfg.SessionStore.CheckTokenRevocation(r.Context(), tokenHash)
-				if err != nil {
-					if cfg.Logger != nil {
-						cfg.Logger.Error("failed to check token revocation", zap.Error(err))
-					}
-					http.Error(w, "internal error", http.StatusInternalServerError)
+			// The token alone does not tell whether its session has ended
+			if err := cfg.Sessions.Check(r.Context(), claims.SessionID, claims.UserID.String()); err != nil {
+				if errors.Is(err, ErrSessionInvalid) {
+					http.Error(w, "session ended", http.StatusUnauthorized)
 					return
 				}
-				if isRevoked {
-					http.Error(w, "token revoked", http.StatusUnauthorized)
-					return
+				if cfg.Logger != nil {
+					cfg.Logger.Error("failed to check session", zap.Error(err))
 				}
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
 			}
 
 			// Token is valid, add to context and continue
@@ -272,24 +189,10 @@ func hashToken(token string) string {
 // HashToken is the exported version of hashToken for use by other packages.
 func HashToken(token string) string { return hashToken(token) }
 
-// currentUnixTime returns the current time as a Unix timestamp.
-func currentUnixTime() int64 { return time.Now().Unix() }
-
-// RequireAuth builds a standard chi/http middleware that validates the JWT,
-// loads the session via SessionStore, emits audit events, and injects *Claims
-// into the request context under claimsKey. It is a thin wrapper around the
-// existing AuthMiddleware config struct with ExcludedPaths left empty (the
-// outer router is responsible for attaching this only on protected subtrees).
-func RequireAuth(tm *TokenManager, ss SessionStore, al *AuditLogger, log *zap.Logger) func(http.Handler) http.Handler {
-	cfg := MiddlewareConfig{
-		TokenManager:    tm,
-		SessionStore:    ss,
-		AuditLogger:     al,
-		Logger:          log,
-		ExcludedPaths:   nil, // outer router decides what is protected
-		AllowRefreshOnly: false,
-	}
-	return AuthMiddleware(cfg)
+// RequireAuth is AuthMiddleware without excluded paths: the outer router attaches
+// it only to protected subtrees.
+func RequireAuth(tm *TokenManager, sessions SessionValidator, log *zap.Logger) func(http.Handler) http.Handler {
+	return AuthMiddleware(MiddlewareConfig{TokenManager: tm, Sessions: sessions, Logger: log})
 }
 
 // ClaimsFromContext retrieves Claims from a plain context.Context.

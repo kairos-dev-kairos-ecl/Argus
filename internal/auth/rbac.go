@@ -15,7 +15,7 @@ const (
 	PermRulesDelete = "rules:delete"
 
 	// Alert permissions
-	PermAlertsRead       = "alerts:read"
+	PermAlertsRead        = "alerts:read"
 	PermAlertsAcknowledge = "alerts:acknowledge"
 
 	// Configuration permissions
@@ -24,14 +24,26 @@ const (
 
 	// Audit log permissions
 	PermAuditRead = "audit:read"
+
+	// Signal permissions
+	PermSignalsRead  = "signals:read"
+	PermQueryExecute = "query:execute"
 )
 
 // Role constants
 const (
-	RoleAdmin    = "admin"
-	RoleAnalyst  = "analyst"
-	RoleViewer   = "viewer"
+	RoleAdmin   = "admin"
+	RoleAnalyst = "analyst"
+	RoleViewer  = "viewer"
 )
+
+var errInvalidRole = &InputError{"invalid role; must be admin, analyst, or viewer"}
+
+// ValidRole reports whether there is such a role.
+func ValidRole(role string) bool {
+	_, ok := PermissionMatrix[role]
+	return ok
+}
 
 // PermissionMatrix defines which roles have which permissions
 var PermissionMatrix = map[string][]string{
@@ -49,6 +61,8 @@ var PermissionMatrix = map[string][]string{
 		PermConfigRead,
 		PermConfigUpdate,
 		PermAuditRead,
+		PermSignalsRead,
+		PermQueryExecute,
 	},
 	RoleAnalyst: {
 		PermUsersRead,
@@ -57,12 +71,15 @@ var PermissionMatrix = map[string][]string{
 		PermAlertsAcknowledge,
 		PermConfigRead,
 		PermAuditRead,
+		PermSignalsRead,
+		PermQueryExecute,
 	},
 	RoleViewer: {
 		PermUsersRead,
 		PermRulesRead,
 		PermAlertsRead,
 		PermConfigRead,
+		PermSignalsRead,
 	},
 }
 
@@ -121,6 +138,9 @@ var PermissionDescriptions = map[string]string{
 	PermConfigUpdate: "Modify system configuration",
 
 	PermAuditRead: "View audit logs",
+
+	PermSignalsRead:  "View signals",
+	PermQueryExecute: "Run SQL queries on signals",
 }
 
 // GetPermissionDescription returns a human-readable description for a permission
@@ -136,9 +156,9 @@ func GetPermissionDescription(permission string) string {
 // For Argus, roles are orthogonal (admin != analyst + viewer)
 // But we can still define which roles can manage which roles
 var RoleManagementMatrix = map[string][]string{
-	RoleAdmin: {RoleAdmin, RoleAnalyst, RoleViewer},
+	RoleAdmin:   {RoleAdmin, RoleAnalyst, RoleViewer},
 	RoleAnalyst: {},
-	RoleViewer: {},
+	RoleViewer:  {},
 }
 
 // CanManageRole checks if one role can manage another role

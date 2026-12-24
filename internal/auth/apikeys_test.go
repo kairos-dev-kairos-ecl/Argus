@@ -245,11 +245,11 @@ func TestValidateAPIKey(t *testing.T) {
 
 	t.Run("table-driven test suite", func(t *testing.T) {
 		tests := []struct {
-			name          string
-			apiKey        *APIKey
-			rawKey        string
-			expectedErr   error
-			shouldUpdate  bool
+			name         string
+			apiKey       *APIKey
+			rawKey       string
+			expectedErr  error
+			shouldUpdate bool
 		}{
 			{
 				name: "valid active key",
@@ -281,11 +281,11 @@ func TestValidateAPIKey(t *testing.T) {
 				shouldUpdate: false,
 			},
 			{
-				name:          "unknown key",
-				apiKey:        nil,
-				rawKey:        "argus_sk_unknown",
-				expectedErr:   ErrAPIKeyNotFound,
-				shouldUpdate:  false,
+				name:         "unknown key",
+				apiKey:       nil,
+				rawKey:       "argus_sk_unknown",
+				expectedErr:  ErrAPIKeyNotFound,
+				shouldUpdate: false,
 			},
 		}
 

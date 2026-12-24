@@ -73,6 +73,9 @@ func HashAPIKey(key string) string {
 // Updates last_used_at on success (best-effort, non-blocking).
 func ValidateAPIKey(ctx context.Context, store ApiKeyStore, rawKey string) (*APIKey, error) {
 	k, err := store.GetByHash(ctx, HashAPIKey(rawKey))
+	if err != nil && !errors.Is(err, ErrAPIKeyNotFound) {
+		return nil, fmt.Errorf("%w: %w", ErrAuthUnavailable, err)
+	}
 	if err != nil || k == nil {
 		return nil, ErrAPIKeyNotFound
 	}
