@@ -67,6 +67,10 @@ func (p *limitedPool) Query(ctx context.Context, sql string, args ...any) (pgx.R
 // InTx runs fn in a transaction and commits if it returns nil. The limit is for
 // all of it, so fn must use the context it is given. What fn returns stays as it
 // is; errors of the statements in it are marked already.
+//
+// The isolation level does not depend on how the server is set up. Whoever waits
+// for a lock has to see afterwards what the holder did, and only at this level
+// does each statement see all that was committed before it.
 func (p *limitedPool) InTx(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error {
 	if p == nil {
 		return ErrAuthUnavailable
@@ -74,7 +78,7 @@ func (p *limitedPool) InTx(ctx context.Context, fn func(ctx context.Context, tx 
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
 	var failed error
-	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+	err := pgx.BeginTxFunc(ctx, p.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		failed = fn(ctx, markingTx{tx})
 		return failed
 	})

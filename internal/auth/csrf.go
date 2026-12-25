@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+
+	"github.com/argusxdr/argus/internal/httpx"
 )
 
 // GenerateCSRFToken generates a new CSRF token using 32 bytes of cryptographically
@@ -24,7 +26,7 @@ func GenerateCSRFToken() (string, error) {
 //
 // For safe methods (GET, HEAD, OPTIONS):
 //   - If csrf_token cookie is missing, generate a new token and set it
-//   - Set X-CSRF-Token response header with the token value
+//   - Set X-CSRF-Token response header with the same value
 //
 // For unsafe methods (POST, PUT, DELETE, PATCH):
 //   - Read csrf_token cookie and X-CSRF-Token header
@@ -32,7 +34,7 @@ func GenerateCSRFToken() (string, error) {
 //   - Otherwise, call next handler
 //
 // Excluded paths are checked against the request URL path and bypass CSRF checks.
-func CSRFMiddleware(excludedPaths []string) func(http.Handler) http.Handler {
+func CSRFMiddleware(excludedPaths []string, cookies httpx.CookiePolicy) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Check if path is excluded from CSRF protection
@@ -48,7 +50,7 @@ func CSRFMiddleware(excludedPaths []string) func(http.Handler) http.Handler {
 			case http.MethodGet, http.MethodHead, http.MethodOptions:
 				// Try to get existing token
 				var tokenValue string
-				cookie, err := r.Cookie("csrf_token")
+				cookie, err := r.Cookie(httpx.CSRFCookieName)
 				if err != nil || cookie.Value == "" {
 					// Generate new token
 					token, err := GenerateCSRFToken()
@@ -59,15 +61,7 @@ func CSRFMiddleware(excludedPaths []string) func(http.Handler) http.Handler {
 					tokenValue = token
 
 					// Set cookie
-					http.SetCookie(w, &http.Cookie{
-						Name:     "csrf_token",
-						Value:    tokenValue,
-						Path:     "/api/v1/auth",
-						HttpOnly: false, // Must be false so JavaScript can read it
-						Secure:   r.TLS != nil,
-						SameSite: http.SameSiteStrictMode,
-						MaxAge:   12 * 3600, // 12 hours
-					})
+					http.SetCookie(w, cookies.CSRFCookie(tokenValue))
 				} else {
 					// Reuse existing token
 					tokenValue = cookie.Value
@@ -81,7 +75,7 @@ func CSRFMiddleware(excludedPaths []string) func(http.Handler) http.Handler {
 			// Unsafe methods (POST, PUT, DELETE, PATCH) — validate token
 			case http.MethodPost, http.MethodPut, http.MethodDelete, "PATCH":
 				// Read csrf_token cookie
-				cookie, err := r.Cookie("csrf_token")
+				cookie, err := r.Cookie(httpx.CSRFCookieName)
 				if err != nil || cookie.Value == "" {
 					respondCSRFError(w, "missing csrf_token cookie")
 					return

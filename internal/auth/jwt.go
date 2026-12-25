@@ -144,28 +144,6 @@ func (tm *TokenManager) VerifyAccessToken(tokenString string) (*Claims, error) {
 	return tm.verify(tokenString, TypeAccess, AudienceAccess, false)
 }
 
-// VerifyTokenSignature verifies only the signature without checking expiry
-// Used for refresh token validation (we allow expired tokens if refresh is valid)
-func (tm *TokenManager) VerifyTokenSignature(tokenString string) (*Claims, error) {
-	claims := &Claims{}
-	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return tm.config.PublicKey, nil
-	}, jwt.WithoutClaimsValidation())
-
-	if err != nil {
-		return nil, fmt.Errorf("token parsing failed: %w", err)
-	}
-
-	if !token.Valid {
-		return nil, fmt.Errorf("invalid token signature")
-	}
-
-	return claims, nil
-}
-
 // IsTokenExpired checks if a token's expiry claim has passed
 func (tm *TokenManager) IsTokenExpired(claims *Claims) bool {
 	if claims.ExpiresAt == nil {

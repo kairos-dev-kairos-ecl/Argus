@@ -186,9 +186,6 @@ func hashToken(token string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// HashToken is the exported version of hashToken for use by other packages.
-func HashToken(token string) string { return hashToken(token) }
-
 // RequireAuth is AuthMiddleware without excluded paths: the outer router attaches
 // it only to protected subtrees.
 func RequireAuth(tm *TokenManager, sessions SessionValidator, log *zap.Logger) func(http.Handler) http.Handler {

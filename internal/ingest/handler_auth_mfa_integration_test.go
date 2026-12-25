@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/argusxdr/argus/internal/auth"
+	"github.com/argusxdr/argus/internal/httpx"
 	"github.com/argusxdr/argus/internal/storage"
 	"github.com/argusxdr/argus/internal/testdb"
 	"github.com/go-chi/chi/v5"
@@ -44,6 +45,7 @@ type mfaEnv struct {
 	h      http.Handler
 	svc    *AuthService
 	userID uuid.UUID
+	key    *rsa.PrivateKey // signs the tokens
 }
 
 func newMFAEnv(t *testing.T) *mfaEnv {
@@ -82,23 +84,32 @@ func newMFAEnv(t *testing.T) *mfaEnv {
 	svc.MFA, err = auth.NewMFAService(auth.NewPgMFAStore(pg.Pool), userSvc, base64.StdEncoding.EncodeToString(kek))
 	require.NoError(t, err)
 	svc.AuditLog = auth.NewAuditLogger(auth.NewPgAuditStore(pg.Pool))
-	return &mfaEnv{t: t, db: pg.Pool, h: newMFAServer(pg.Pool, svc), svc: svc, userID: userID}
+	return &mfaEnv{t: t, db: pg.Pool, h: newMFAServer(pg.Pool, svc), svc: svc, userID: userID, key: key}
 }
 
 func newMFAServer(db *pgxpool.Pool, svc *AuthService) http.Handler {
 	h := NewQueryHandler(nil, nil, nil)
 	h.SetPool(db)
 	h.SetAuthService(svc)
+	h.SetRateLimiter(unlimited{})
 	mux := chi.NewRouter()
+	mux.Use(httpx.ClientIP([]string{"192.0.2.1"})) // what httptest requests come from
 	mux.Use(auth.AuthMiddleware(auth.MiddlewareConfig{
 		TokenManager: svc.TokenMgr,
 		Sessions:     svc.Sessions,
 		ExcludedPaths: map[string]bool{"/api/v1/auth/login": true, "/api/v1/auth/mfa/challenge": true,
-			"/api/v1/auth/refresh": true, "/api/v1/auth/setup": true},
+			"/api/v1/auth/refresh": true, "/api/v1/auth/setup": true, "/api/v1/auth/logout": true},
 		ExcludedPrefixes: []string{"/api/v1/invite/"},
 	}))
 	h.RegisterRoutes(mux)
 	return mux
+}
+
+// unlimited is a resilience.Limiter for tests that sign in often.
+type unlimited struct{}
+
+func (unlimited) Allow(context.Context, string, int, time.Duration) (bool, int, error) {
+	return true, 0, nil
 }
 
 // otherServer is a second process with the same keys and database. Nobody tells

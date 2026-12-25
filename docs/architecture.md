@@ -217,9 +217,9 @@ Migrations: `golang-migrate/migrate/v4` with embedded SQL files in `migrations/`
 | `baseline:<app>:<layer>:<cat>` | 5m | Cached baseline profile |
 | `geoip:<ip>` | 24h | Cached GeoIP lookup result |
 | `apikey:<hash>` | 5m | Cached API key validation result |
-| `rate:<ip>` | 1m | Rate limiter counter |
+| `rl:<route>:<client>` | 2m | Requests counted for a rate limit |
 
-Redis is non-critical. If Redis is unavailable, the server degrades gracefully: trace correlation is skipped, baseline scores default to 0.0, GeoIP is skipped. Ingest continues.
+Redis is non-critical. If Redis is unavailable, the server degrades gracefully: trace correlation is skipped, baseline scores default to 0.0, GeoIP is skipped, and each server process counts rate limits by itself. Ingest continues.
 
 ---
 

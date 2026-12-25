@@ -98,45 +98,48 @@ func (m *MockWriter) Signals() []*v1.ArgusSignal {
 	return m.signals
 }
 
-// TestWorkerPool_SpawnsCorrectNumberOfWorkers tests that Start() creates exactly N goroutines
+// blockingWriter holds every worker that writes until release is closed.
+type blockingWriter struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingWriter) Write(context.Context, *v1.ArgusSignal) error {
+	w.started <- struct{}{}
+	<-w.release
+	return nil
+}
+
+// TestWorkerPool_SpawnsCorrectNumberOfWorkers tests that exactly numWorkers signals are
+// handled at once. It counts busy workers, not the goroutines of the whole process,
+// because goroutines left by other tests may end at any time.
 func TestWorkerPool_SpawnsCorrectNumberOfWorkers(t *testing.T) {
-	ctx := context.Background()
-	logger := zap.NewNop()
+	const numWorkers = 5
+	queue := make(chan *v1.ArgusSignal, 2*numWorkers)
+	for range 2 * numWorkers {
+		queue <- &v1.ArgusSignal{SignalId: "signal"}
+	}
+	writer := &blockingWriter{started: make(chan struct{}, 2*numWorkers), release: make(chan struct{})}
 
-	// Create a queue
-	queue := make(chan *v1.ArgusSignal, 100)
-	defer close(queue)
+	pool := pipeline.NewWorkerPool(queue, NewMockPipeline().chain, writer, numWorkers, zap.NewNop())
+	require.NoError(t, pool.Start(context.Background()))
 
-	// Create a mock pipeline
-	mockPipeline := NewMockPipeline()
+	for i := range numWorkers {
+		select {
+		case <-writer.started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d of %d workers are running", i, numWorkers)
+		}
+	}
+	select {
+	case <-writer.started:
+		t.Errorf("more than %d workers are running", numWorkers)
+	case <-time.After(100 * time.Millisecond):
+	}
 
-	// Create storage writer
-	writer := &MockWriter{}
-
-	// Create worker pool with 5 workers
-	numWorkers := 5
-	pool := pipeline.NewWorkerPool(queue, mockPipeline.chain, writer, numWorkers, logger)
-
-	// Record goroutine count before start
-	initialGoroutines := runtime.NumGoroutine()
-
-	// Start the pool
-	err := pool.Start(ctx)
-	require.NoError(t, err)
-
-	// Give goroutines time to start
-	time.Sleep(100 * time.Millisecond)
-
-	// Check goroutine count
-	finalGoroutines := runtime.NumGoroutine()
-	addedGoroutines := finalGoroutines - initialGoroutines
-
-	// Should have roughly numWorkers new goroutines added
-	assert.GreaterOrEqual(t, addedGoroutines, numWorkers,
-		"Expected at least %d new goroutines, got %d", numWorkers, addedGoroutines)
-
-	// Clean up
-	pool.Shutdown()
+	close(writer.release)
+	close(queue)
+	require.NoError(t, pool.Wait())
 }
 
 // TestWorkerPool_GoroutineCountStableWithIncreasingVolume tests Pitfall 6 prevention:

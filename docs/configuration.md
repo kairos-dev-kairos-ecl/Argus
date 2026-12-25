@@ -24,6 +24,11 @@ server:
   grpc_addr: "localhost:5001"
   # HTTP server listen address (REST API + dashboard)
   http_addr: "localhost:8080"
+  # The address that users open: scheme and host, no path. Set it if that is https.
+  # See "Behind a proxy"
+  public_url: ""   # such as "https://argus.example.com"
+  # Addresses and ranges of the proxies in front of Argus, and of nothing else
+  trusted_proxies: []   # such as ["10.0.0.5", "fd00:1::/64"]
   # HTTP read/write timeout
   read_timeout:  "30s"
   write_timeout: "60s"
@@ -106,9 +111,6 @@ auth:
     idle_timeout: "12h"
     # ... and in any case after this long
     max_lifetime: "168h"
-  # CSRF
-  csrf_enabled: true
-  csrf_cookie_secure: false   # Set true in production (HTTPS only)
   # MFA
   mfa_issuer: "ArgusXDR"
   # New passwords need 15 characters, at most 72 bytes, and must not be known from
@@ -170,6 +172,8 @@ Every config key can be overridden with an environment variable prefixed `ARGUS_
 | `storage.redis.password` | `ARGUS_STORAGE_REDIS_PASSWORD` |
 | `ingest.queue_capacity` | `ARGUS_INGEST_QUEUE_CAPACITY` |
 | `ingest.batch_size` | `ARGUS_INGEST_BATCH_SIZE` |
+| `server.public_url` | `ARGUS_SERVER_PUBLIC_URL` |
+| `server.trusted_proxies` | `ARGUS_SERVER_TRUSTED_PROXIES` (separated by commas) |
 | `server.data_dir` | `ARGUS_SERVER_DATA_DIR` |
 | `database.postgres.dsn` | `ARGUS_DATABASE_POSTGRES_DSN` |
 | `database.postgres.retry_for` | `ARGUS_DATABASE_POSTGRES_RETRY_FOR` |
@@ -212,6 +216,35 @@ A key that is not set is created at the first start and kept in the data directo
 The server does not start if a key is invalid or cannot be saved. It never replaces a key that is there. When it creates one it logs the warning `created a new key`: after the first start, that means that the data directory was lost.
 
 It does not start without PostgreSQL either. It tries to connect for `database.postgres.retry_for` (default `60s`, at least `1s`), then exits with an error, as it does when a migration fails. The DSN must be a `postgres://` URL.
+
+---
+
+## Behind a proxy
+
+Set both of these if a reverse proxy or load balancer is in front of Argus. Neither has a flag. The server does not start if one is invalid.
+
+**`server.public_url`** is the address that users open, such as `https://argus.example.com`. When it is https, cookies are sent over https only, and the refresh cookie is named `__Host-refresh_token` instead of `refresh_token`. Argus cannot see that by itself, because the proxy handles TLS. Links to accept an invite start with this address too.
+
+- Without it login works, also through a TLS proxy, but the cookies are not marked `Secure`. The server warns at startup.
+- Changing it from http or nothing to https signs everybody out once.
+- With https, open Argus at that address, also from the terminal UI on the same machine. Over plain http the cookies are not sent back, and login fails with 403.
+
+**`server.trusted_proxies`** lists the addresses that Argus is called from by your proxies, as addresses (`10.0.0.5`) or ranges (`10.0.5.0/28`). Only from these does it believe `X-Forwarded-For`, and it takes the last address there that is not one of them. It reads no other forwarding header.
+
+- Each proxy must append the address it is called from, without a port. In nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+- Without this setting, all users behind the proxy count as one client and share the rate limits below. The server warns about it when such a request arrives.
+- List only the addresses of the proxies themselves, never a network that has users in it. Anybody in a trusted range can choose the address that Argus sees: they avoid the rate limits, and the forged address is stored with their session and in the audit log. The server warns at startup about an IPv4 range of /16 or larger and an IPv6 range of /48 or larger, and does not start with `0.0.0.0/0` or `::/0`.
+
+### Rate limits
+
+| Requests | Limit | Counted per |
+|----------|-------|-------------|
+| Login, MFA challenge, setup, accepting an invite | 5 a minute each | Client address |
+| Refreshing a login | 30 a minute | Client address |
+| Logout | 60 a minute | Client address |
+| SQL queries, topology overview | 60 a minute each | User |
+
+All addresses of an IPv6 /64 count as one client. Over the limit the answer is 429 with `Retry-After`. The counts are in Redis, so servers that use the same Redis share them. If it does not answer within half a second, each server counts by itself and tries Redis again every 5 seconds.
 
 ---
 

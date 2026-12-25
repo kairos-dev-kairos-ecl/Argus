@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -77,8 +74,8 @@ func (al *AuditLogger) LogAction(ctx context.Context, action, resource string, d
 		userID = &claims.UserID
 	}
 
-	// Callers that have an *http.Request pass IP/UserAgent in the detail map.
-	var ipAddress, userAgent string
+	// Callers that know the client's address pass it in the detail map
+	ipAddress, _ := detail["ip"].(string)
 
 	entry := &AuditLogEntry{
 		ID:        uuid.New(),
@@ -87,7 +84,6 @@ func (al *AuditLogger) LogAction(ctx context.Context, action, resource string, d
 		Resource:  resource,
 		Detail:    detail,
 		IPAddress: ipAddress,
-		UserAgent: userAgent,
 		Timestamp: time.Now(),
 	}
 
@@ -215,39 +211,4 @@ func (al *AuditLogger) ExportCSV(ctx context.Context, filters map[string]interfa
 	}
 
 	return csv, nil
-}
-
-// getClientIP extracts the client IP from the request (without port)
-func getClientIP(r *http.Request) string {
-	// Check X-Forwarded-For header first (for proxies)
-	// Format can be "IP" or "IP:port" or "IP, IP, IP" (comma-separated)
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Take first IP from list
-		if idx := strings.Index(xff, ","); idx != -1 {
-			xff = xff[:idx]
-		}
-		// Strip port if present
-		if ip, _, err := net.SplitHostPort(xff); err == nil {
-			return ip
-		}
-		return strings.TrimSpace(xff)
-	}
-
-	// Check X-Real-IP header
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		// Strip port if present
-		if ip, _, err := net.SplitHostPort(xri); err == nil {
-			return ip
-		}
-		return strings.TrimSpace(xri)
-	}
-
-	// Fall back to RemoteAddr (format: "IP:port")
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		// If no port, return as-is
-		return r.RemoteAddr
-	}
-
-	return ip
 }

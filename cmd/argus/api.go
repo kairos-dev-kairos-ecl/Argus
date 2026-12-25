@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/argusxdr/argus/internal/detection/engine"
 	"github.com/argusxdr/argus/internal/detection/loader"
 	"github.com/argusxdr/argus/internal/detection/worker"
+	"github.com/argusxdr/argus/internal/httpx"
 	"github.com/argusxdr/argus/internal/ingest"
 	"github.com/argusxdr/argus/internal/kairos"
 	"github.com/argusxdr/argus/internal/metrics"
@@ -67,6 +69,10 @@ func init() {
 	// HTTP server flags
 	apiCmd.Flags().String("http-addr", "localhost:8080", "HTTP server address")
 	viper.BindEnv("server.http.addr", "ARGUS_SERVER_HTTP_ADDR")
+
+	// The address that users open, and the proxies that may tell who the client is
+	viper.BindEnv("server.public_url", "ARGUS_SERVER_PUBLIC_URL")
+	viper.BindEnv("server.trusted_proxies", "ARGUS_SERVER_TRUSTED_PROXIES")
 
 	// Database flags
 	apiCmd.Flags().String("clickhouse-dsn", "localhost:9000", "ClickHouse address (host:port)")
@@ -185,6 +191,34 @@ func sessionLimits() (idle, lifetime time.Duration, err error) {
 	return idle, lifetime, nil
 }
 
+// addressSettings returns the checked settings server.public_url and
+// server.trusted_proxies.
+func addressSettings() (publicURL string, trustedProxies []string, err error) {
+	publicURL, err = httpx.ParsePublicURL(strings.TrimSpace(viper.GetString("server.public_url")))
+	if err != nil {
+		return "", nil, fmt.Errorf("server.public_url %w", err)
+	}
+	var entries []string
+	switch value := viper.Get("server.trusted_proxies").(type) {
+	case nil:
+	case string:
+		entries = []string{value}
+	case []string:
+		entries = value
+	case []any:
+		for _, v := range value {
+			entries = append(entries, fmt.Sprint(v))
+		}
+	default:
+		return "", nil, errors.New("server.trusted_proxies must be a list of IP addresses and ranges")
+	}
+	trustedProxies, err = httpx.ParseTrustedProxies(entries)
+	if err != nil {
+		return "", nil, fmt.Errorf("server.trusted_proxies: %w", err)
+	}
+	return publicURL, trustedProxies, nil
+}
+
 // runAPI starts the Argus query API subsystem only.
 // It does not start without its keys and PostgreSQL, which authentication needs.
 // Per P3 (Graceful Degradation): starts even when ClickHouse is unavailable.
@@ -213,6 +247,19 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	idle, lifetime, err := sessionLimits()
 	if err != nil {
 		return err
+	}
+	publicURL, trustedProxies, err := addressSettings()
+	if err != nil {
+		return err
+	}
+	if publicURL == "" {
+		log.Warn("server.public_url (ARGUS_SERVER_PUBLIC_URL) is not set, so cookies are also sent over " +
+			"plain http. If users open Argus over https, for example through a proxy, set it to that address, " +
+			"such as https://argus.example.com")
+	}
+	if broad := httpx.BroadRanges(trustedProxies); len(broad) > 0 {
+		log.Warn("server.trusted_proxies has large ranges. Everybody in them can forge their address, and so "+
+			"avoid the rate limits: list only the addresses of the proxies", zap.Strings("ranges", broad))
 	}
 	breached, err := newBreachChecker(log)
 	if err != nil {
@@ -420,7 +467,8 @@ func runAPI(cmd *cobra.Command, args []string) error {
 
 	// Middleware
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(httpx.ClientIP(trustedProxies))
+	r.Use(httpx.WarnProxies(trustedProxies, log))
 	r.Use(middleware.Recoverer)
 
 	// CORS middleware for development (allow localhost:5173)
@@ -463,6 +511,8 @@ func runAPI(cmd *cobra.Command, args []string) error {
 			"/api/v1/auth/refresh":       true,
 			"/api/v1/auth/mfa/challenge": true,
 			"/api/v1/auth/csrf-token":    true,
+			// Ends the session of the refresh cookie; the access token may have expired
+			"/api/v1/auth/logout": true,
 			// Signal ingest (protected by API key, not JWT)
 			"/v1/signals":        true,
 			"/v1/signals/stream": true,
@@ -480,12 +530,13 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	// Prometheus metrics
 	r.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
 
-	// Wire rate limiter to query handler if Redis is available
-	if redisClient != nil {
-		rl := resilience.NewRedisRateLimiter(redisClient)
-		queryHandler.SetRateLimiter(rl)
-		log.Info("rate limiter wired to query handler")
+	// Without Redis the handler counts by itself
+	if redisAddr != "" {
+		limiter := resilience.NewFallbackLimiter(redisAddr, log)
+		defer limiter.Close()
+		queryHandler.SetRateLimiter(limiter)
 	}
+	queryHandler.SetCookies(httpx.CookiePolicy{PublicURL: publicURL})
 
 	// Query API — returns 503 on individual endpoints when ClickHouse unavailable
 	queryHandler.RegisterRoutes(r)

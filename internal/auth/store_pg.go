@@ -622,7 +622,7 @@ func (s *PgAuditStore) GetEntries(ctx context.Context, filters map[string]interf
 		return nil, ErrAuthUnavailable
 	}
 	rows, err := s.db.Query(ctx, `
-        SELECT id, user_id, action, resource, COALESCE(detail, '{}'), COALESCE(ip_address::text, ''), COALESCE(user_agent, ''), timestamp
+        SELECT id, user_id, action, resource, COALESCE(detail, '{}'), COALESCE(host(ip_address), ''), COALESCE(user_agent, ''), timestamp
         FROM audit_log ORDER BY timestamp DESC LIMIT $1 OFFSET $2
     `, limit, offset)
 	if err != nil {
@@ -637,7 +637,7 @@ func (s *PgAuditStore) GetEntriesByUser(ctx context.Context, userID uuid.UUID, l
 		return nil, ErrAuthUnavailable
 	}
 	rows, err := s.db.Query(ctx, `
-        SELECT id, user_id, action, resource, COALESCE(detail, '{}'), COALESCE(ip_address::text, ''), COALESCE(user_agent, ''), timestamp
+        SELECT id, user_id, action, resource, COALESCE(detail, '{}'), COALESCE(host(ip_address), ''), COALESCE(user_agent, ''), timestamp
         FROM audit_log WHERE user_id=$1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3
     `, userID, limit, offset)
 	if err != nil {
@@ -652,7 +652,7 @@ func (s *PgAuditStore) GetEntriesByAction(ctx context.Context, action string, li
 		return nil, ErrAuthUnavailable
 	}
 	rows, err := s.db.Query(ctx, `
-        SELECT id, user_id, action, resource, COALESCE(detail, '{}'), COALESCE(ip_address::text, ''), COALESCE(user_agent, ''), timestamp
+        SELECT id, user_id, action, resource, COALESCE(detail, '{}'), COALESCE(host(ip_address), ''), COALESCE(user_agent, ''), timestamp
         FROM audit_log WHERE action=$1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3
     `, action, limit, offset)
 	if err != nil {

@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/argusxdr/argus/internal/httpx"
 )
 
 func TestCSRFMiddleware_SafeMethods(t *testing.T) {
@@ -49,7 +51,7 @@ func TestCSRFMiddleware_SafeMethods(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			middleware := CSRFMiddleware([]string{})
+			middleware := CSRFMiddleware(nil, httpx.CookiePolicy{})
 			nextCalled := false
 			nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				nextCalled = true
@@ -90,6 +92,7 @@ func TestCSRFMiddleware_SafeMethods(t *testing.T) {
 				for _, cookie := range cookies {
 					if cookie.Name == "csrf_token" {
 						found = true
+						assert.Equal(t, w.Header().Get("X-CSRF-Token"), cookie.Value, "header and cookie must agree")
 						assert.False(t, cookie.HttpOnly, "csrf_token should not be HttpOnly")
 						assert.Equal(t, "/api/v1/auth", cookie.Path, "csrf_token should have correct path")
 						assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite, "csrf_token should use SameSiteStrict")
@@ -179,7 +182,7 @@ func TestCSRFMiddleware_UnsafeMethods(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			middleware := CSRFMiddleware([]string{})
+			middleware := CSRFMiddleware(nil, httpx.CookiePolicy{})
 			nextCalled := false
 			nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				nextCalled = true
@@ -229,7 +232,7 @@ func TestCSRFMiddleware_ExcludedPaths(t *testing.T) {
 		"/v1/schema/signals",
 	}
 
-	middleware := CSRFMiddleware(excludedPaths)
+	middleware := CSRFMiddleware(excludedPaths, httpx.CookiePolicy{})
 	nextCalled := false
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		nextCalled = true
@@ -272,7 +275,7 @@ func TestCSRFMiddleware_ConstantTimeCompare(t *testing.T) {
 	// This test verifies that mismatched tokens are rejected
 	// without timing attacks
 
-	middleware := CSRFMiddleware([]string{})
+	middleware := CSRFMiddleware(nil, httpx.CookiePolicy{})
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})

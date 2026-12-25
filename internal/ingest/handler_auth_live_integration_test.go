@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/argusxdr/argus/internal/auth"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -166,10 +168,13 @@ func TestSession_StoreFailureGets503(t *testing.T) {
 func TestLogin_ClientAddress(t *testing.T) {
 	e := newMFAEnv(t)
 	for header, want := range map[string]*string{
-		"203.0.113.7":           ptr("203.0.113.7/32"),
-		"203.0.113.7, 10.0.0.1": nil,
-		"unknown":               nil,
-		"fe80::1%eth0":          ptr("fe80::1/128"),
+		"203.0.113.7":            ptr("203.0.113.7/32"),
+		"203.0.113.7, 10.0.0.1":  ptr("10.0.0.1/32"),
+		"203.0.113.7, 192.0.2.1": ptr("203.0.113.7/32"),
+		"unknown":                nil,
+		"fe80::1%eth0":           ptr("fe80::1/128"),
+		"2001:db8:1:2:3:4:5:6":   ptr("2001:db8:1:2:3:4:5:6/128"),
+		"":                       nil,
 	} {
 		access, _ := e.signIn("X-Forwarded-For", header)
 		claims, err := e.svc.TokenMgr.VerifyAccessToken(access)
@@ -178,6 +183,105 @@ func TestLogin_ClientAddress(t *testing.T) {
 		require.NoError(t, e.db.QueryRow(context.Background(),
 			`SELECT ip_address::text FROM sessions WHERE id = $1`, claims.SessionID).Scan(&got))
 		assert.Equal(t, want, got, header)
+		require.NoError(t, e.db.QueryRow(context.Background(),
+			`SELECT ip_address::text FROM audit_log ORDER BY timestamp DESC LIMIT 1`).Scan(&got))
+		assert.Equal(t, want, got, "audit log, %s", header)
+	}
+}
+
+// logout signs out with a refresh cookie, an access token, or neither.
+func (e *mfaEnv) logout(access, cookie string) *httptest.ResponseRecorder {
+	e.t.Helper()
+	req := httptest.NewRequest("POST", "/api/v1/auth/logout", nil)
+	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: "csrf"})
+	req.Header.Set("X-CSRF-Token", "csrf")
+	if access != "" {
+		req.Header.Set("Authorization", "Bearer "+access)
+	}
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: "refresh_token", Value: cookie})
+	}
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	return w
+}
+
+func TestLogout(t *testing.T) {
+	e := newMFAEnv(t)
+	victim, _ := e.signIn()
+	claims, err := e.svc.TokenMgr.VerifyAccessToken(victim)
+	require.NoError(t, err)
+	// As the access token of the victim, but expired
+	expired, err := jwt.ParseWithClaims(victim, &auth.Claims{}, nil, jwt.WithoutClaimsValidation())
+	require.ErrorIs(t, err, jwt.ErrTokenUnverifiable)
+	expired.Claims.(*auth.Claims).ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Hour))
+	old, err := expired.SignedString(e.key)
+	require.NoError(t, err)
+	mfaToken, err := e.svc.TokenMgr.IssueMFAToken(&auth.User{ID: claims.UserID})
+	require.NoError(t, err)
+
+	nothing := e.logout("", "")
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"unknown cookie":        e.logout("", "made up"),
+		"session ID as cookie":  e.logout("", claims.SessionID),
+		"expired access token":  e.logout(old, ""),
+		"MFA token":             e.logout(mfaToken, ""),
+		"no token":              e.logout("made up", ""),
+		"token without a proof": e.logout(victim[:strings.LastIndex(victim, ".")+1], ""),
+	} {
+		assert.Equal(t, http.StatusOK, w.Code, name)
+		assert.Equal(t, nothing.Body.String(), w.Body.String(), name)
+		assert.Equal(t, nothing.Header(), w.Header(), name)
+	}
+	require.Equal(t, http.StatusOK, e.call("GET", sessionsPath, victim), "somebody else ended the session")
+
+	access, cookie := e.signIn()
+	_, _, next := e.refresh(cookie)
+	w := e.logout(old, next)
+	assert.Equal(t, nothing.Body.String(), w.Body.String())
+	assert.Equal(t, nothing.Header(), w.Header())
+	require.Len(t, w.Result().Cookies(), 1)
+	assert.Negative(t, w.Result().Cookies()[0].MaxAge)
+	assert.Equal(t, http.StatusUnauthorized, e.call("GET", sessionsPath, access))
+	status, _, _ := e.refresh(next)
+	assert.Equal(t, http.StatusUnauthorized, status)
+	assert.Equal(t, http.StatusOK, e.call("GET", sessionsPath, victim))
+}
+
+// If the session goes on, the browser has to keep what it needs to try again.
+func TestLogout_FailedOneCanBeRepeated(t *testing.T) {
+	e := newMFAEnv(t)
+	access, cookie := e.signIn()
+	for name, bearer := range map[string]string{"cookie only": "", "with access token": access} {
+		e.exec(`ALTER TABLE sessions RENAME TO sessions_away`)
+		w := e.logout(bearer, cookie)
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code, name)
+		assert.Empty(t, w.Header().Values("Set-Cookie"), name)
+		e.exec(`ALTER TABLE sessions_away RENAME TO sessions`)
+	}
+	w := e.logout("", cookie)
+	assert.Equal(t, http.StatusOK, w.Code)
+	require.Len(t, w.Result().Cookies(), 1)
+	assert.Negative(t, w.Result().Cookies()[0].MaxAge)
+	status, _, _ := e.refresh(cookie)
+	assert.Equal(t, http.StatusUnauthorized, status)
+	assert.Zero(t, e.liveSessions())
+}
+
+func TestAudit_ShowsPlainAddresses(t *testing.T) {
+	e := newMFAEnv(t)
+	e.signIn("X-Forwarded-For", "203.0.113.7")
+	ctx, store := context.Background(), auth.NewPgAuditStore(e.db)
+	all, err := store.GetEntries(ctx, nil, 10, 0)
+	require.NoError(t, err)
+	byAction, err := store.GetEntriesByAction(ctx, auth.ActionLogin, 10, 0)
+	require.NoError(t, err)
+	e.exec(`UPDATE audit_log SET user_id = $1`, e.userID)
+	byUser, err := store.GetEntriesByUser(ctx, e.userID, 10, 0)
+	require.NoError(t, err)
+	for _, entries := range [][]*auth.AuditLogEntry{all, byAction, byUser} {
+		require.Len(t, entries, 1)
+		assert.Equal(t, "203.0.113.7", entries[0].IPAddress)
 	}
 }
 

@@ -8,7 +8,9 @@ import (
 
 type KeyFunc func(*http.Request) string
 
-func Limit(rl *RedisRateLimiter, keyFn KeyFunc, limit int, window time.Duration) func(http.Handler) http.Handler {
+// Limit answers 429 to requests over the limit for their key. A request without a
+// key is not limited.
+func Limit(rl Limiter, keyFn KeyFunc, limit int, window time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := keyFn(r)

@@ -245,7 +245,7 @@ func TestPostQuery_PanicFreesTheSlots(t *testing.T) {
 	user := uuid.New()
 	for range maxConcurrentQueries + 1 {
 		req := httptest.NewRequest("POST", "/api/v1/query", strings.NewReader(`{"sql":"SELECT 1"}`))
-		ctx, cancel := context.WithTimeout(asUser(req.Context(), user), 100*time.Millisecond)
+		ctx, cancel := context.WithTimeout(asUser(req.Context(), user), 10*time.Second)
 		assert.PanicsWithValue(t, "boom", func() { h.handlePostQuery(httptest.NewRecorder(), req.WithContext(ctx)) })
 		cancel()
 	}

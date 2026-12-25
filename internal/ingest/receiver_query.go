@@ -16,6 +16,7 @@ import (
 	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
 	"github.com/argusxdr/argus/internal/auth"
 	"github.com/argusxdr/argus/internal/detection/engine"
+	"github.com/argusxdr/argus/internal/httpx"
 	"github.com/argusxdr/argus/internal/metrics"
 	"github.com/argusxdr/argus/internal/resilience"
 	"github.com/argusxdr/argus/internal/storage"
@@ -57,11 +58,12 @@ type QueryHandler struct {
 	queryRunning func(ctx context.Context, queryID string) (bool, error)
 	metrics      *metrics.HTTP
 	log          *zap.Logger
-	store        *engine.RuleStore            // may be nil if detection engine not wired
-	alertRouter  *AlertRouter                 // may be nil — alert pipeline disabled
-	authService  *AuthService                 // may be nil — auth disabled
-	pool         *pgxpool.Pool                // may be nil — PostgreSQL not configured
-	rl           *resilience.RedisRateLimiter // may be nil — rate limiting disabled
+	store        *engine.RuleStore  // may be nil if detection engine not wired
+	alertRouter  *AlertRouter       // may be nil — alert pipeline disabled
+	authService  *AuthService       // may be nil — auth disabled
+	pool         *pgxpool.Pool      // may be nil — PostgreSQL not configured
+	rl           resilience.Limiter // never nil
+	cookies      httpx.CookiePolicy
 }
 
 // NewQueryHandler creates a new QueryHandler.
@@ -78,6 +80,7 @@ func NewQueryHandler(ch *storage.ClickHouse, httpMetrics *metrics.HTTP, log *zap
 		querySlots:   querySlots{all: make(chan struct{}, maxConcurrentQueries)},
 		metrics:      httpMetrics,
 		log:          log,
+		rl:           resilience.NewMemoryLimiter(),
 	}
 }
 
@@ -99,9 +102,21 @@ func (h *QueryHandler) SetAuthService(svc *AuthService) {
 // SetPool wires the PostgreSQL pool for rules and apps CRUD handlers.
 func (h *QueryHandler) SetPool(p *pgxpool.Pool) { h.pool = p }
 
-// SetRateLimiter wires the Redis-backed rate limiter for endpoint protection.
-func (h *QueryHandler) SetRateLimiter(rl *resilience.RedisRateLimiter) {
+// SetRateLimiter replaces the limiter that counts in this process only. Like
+// SetCookies, call it before RegisterRoutes.
+func (h *QueryHandler) SetRateLimiter(rl resilience.Limiter) {
 	h.rl = rl
+}
+
+// SetCookies sets how cookies are made. Without it they are for plain http.
+func (h *QueryHandler) SetCookies(p httpx.CookiePolicy) { h.cookies = p }
+
+// limitClient limits the requests of one client per minute, counting each name
+// separately.
+func (h *QueryHandler) limitClient(name string, limit int) func(http.Handler) http.Handler {
+	return resilience.Limit(h.rl, func(r *http.Request) string {
+		return "rl:" + name + ":" + httpx.ClientKey(r)
+	}, limit, time.Minute)
 }
 
 // authAvailable returns true if the auth service is configured.
@@ -118,7 +133,7 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 	// Public: setup status check and invite flow (no JWT required)
 	mux.Get("/api/v1/setup/status", h.handleSetupStatus)
 	mux.Get("/api/v1/invite/{token}", h.handleInviteGet)
-	mux.Post("/api/v1/invite/{token}/accept", h.handleInviteAccept)
+	mux.With(h.limitClient("invite", 5)).Post("/api/v1/invite/{token}/accept", h.handleInviteAccept)
 
 	// Protected API routes
 	mux.Route("/api/v1", func(r chi.Router) {
@@ -130,18 +145,16 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 		// Rate limited (60/60s per user, counted separately)
 		overview := r.With(auth.RequirePermission(auth.PermSignalsRead))
 		query := r.With(auth.RequirePermission(auth.PermQueryExecute))
-		if h.rl != nil {
-			perUser := func(prefix string) func(*http.Request) string {
-				return func(r *http.Request) string {
-					if uid, ok := auth.UserIDFromContext(r.Context()); ok {
-						return prefix + uid.String()
-					}
-					return ""
+		perUser := func(prefix string) func(*http.Request) string {
+			return func(r *http.Request) string {
+				if uid, ok := auth.UserIDFromContext(r.Context()); ok {
+					return prefix + uid.String()
 				}
+				return ""
 			}
-			overview = overview.With(resilience.Limit(h.rl, perUser("rl:overview:"), 60, 60*time.Second))
-			query = query.With(resilience.Limit(h.rl, perUser("rl:query:"), 60, 60*time.Second))
 		}
+		overview = overview.With(resilience.Limit(h.rl, perUser("rl:overview:"), 60, 60*time.Second))
+		query = query.With(resilience.Limit(h.rl, perUser("rl:query:"), 60, 60*time.Second))
 		overview.Get("/overview", h.handleGetOverview)
 		query.Post("/query", h.handlePostQuery)
 
@@ -175,35 +188,17 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 		r.Route("/auth", func(r chi.Router) {
 			// Mount CSRF middleware for all mutating auth routes
 			// Excluded paths: /refresh (uses HttpOnly cookie, not CSRF-protected)
-			r.Use(auth.CSRFMiddleware([]string{"/api/v1/auth/refresh"}))
+			r.Use(auth.CSRFMiddleware([]string{"/api/v1/auth/refresh"}, h.cookies))
 
-			// Login with rate limiting (5/60s per IP)
-			if h.rl != nil {
-				loginKeyFn := func(r *http.Request) string {
-					return "rl:login:" + clientIP(r)
-				}
-				r.With(resilience.Limit(h.rl, loginKeyFn, 5, 60*time.Second)).Post("/login", h.handleLogin)
-			} else {
-				r.Post("/login", h.handleLogin)
-			}
+			r.With(h.limitClient("login", 5)).Post("/login", h.handleLogin)
 
-			// Refresh with rate limiting (30/60s per session) — NOT protected by CSRF middleware
-			if h.rl != nil {
-				refreshKeyFn := func(r *http.Request) string {
-					if c, err := r.Cookie("refresh_token"); err == nil && c.Value != "" {
-						return "rl:refresh:" + auth.HashToken(c.Value)
-					}
-					return "rl:refresh:ip:" + clientIP(r)
-				}
-				r.With(resilience.Limit(h.rl, refreshKeyFn, 30, 60*time.Second)).Post("/refresh", h.handleRefreshToken)
-			} else {
-				r.Post("/refresh", h.handleRefreshToken)
-			}
+			// NOT protected by CSRF middleware. Limited by address, not by cookie: a
+			// client can send another cookie each time
+			r.With(h.limitClient("refresh", 30)).Post("/refresh", h.handleRefreshToken)
 
-			// Logout (no rate limiting)
-			r.Post("/logout", h.handleLogout)
-			// Setup (no rate limiting)
-			r.Post("/setup", h.handleSetup)
+			// Logout (public: the refresh cookie is enough)
+			r.With(h.limitClient("logout", 60)).Post("/logout", h.handleLogout)
+			r.With(h.limitClient("setup", 5)).Post("/setup", h.handleSetup)
 
 			// CSRF Token endpoint (GET, safe method)
 			r.Get("/csrf-token", h.handleCSRFToken)
@@ -217,7 +212,7 @@ func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
 				// Disable (protected by JWT and CSRF)
 				r.Post("/disable", h.handleMFADisable)
 				// Challenge (public — uses mfa_token instead of access token)
-				r.Post("/challenge", h.handleMFAChallenge)
+				r.With(h.limitClient("challenge", 5)).Post("/challenge", h.handleMFAChallenge)
 			})
 
 			// Change the own password (protected by JWT and CSRF)
@@ -1100,43 +1095,4 @@ ORDER BY timestamp ASC, signal_id ASC
 LIMIT ` + strconv.FormatInt(limit, 10)
 
 	return query, args
-}
-
-// clientIP extracts the client IP from the request, handling X-Forwarded-For and X-Real-IP headers.
-func clientIP(r *http.Request) string {
-	var ip string
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		ip = xff
-	} else if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		ip = xri
-	} else {
-		ip = r.RemoteAddr
-	}
-
-	// Safeguard against empty IP
-	if len(ip) == 0 {
-		return ""
-	}
-
-	// For X-Forwarded-For which can have multiple IPs, take the first one
-	if idx := strings.Index(ip, ","); idx >= 0 {
-		ip = strings.TrimSpace(ip[:idx])
-	}
-
-	// Strip port from IP:port format
-	if idx := strings.LastIndex(ip, ":"); idx > 0 {
-		// Check if it's IPv6 (has multiple colons)
-		if strings.Count(ip, ":") > 1 {
-			// IPv6 address in brackets like [::1]:port, strip port
-			if ip[0] == '[' && idx > 1 {
-				return ip[1 : idx-1]
-			}
-			// IPv6 without brackets, return as-is
-			return ip
-		}
-		// IPv4 with port
-		return ip[:idx]
-	}
-
-	return ip
 }

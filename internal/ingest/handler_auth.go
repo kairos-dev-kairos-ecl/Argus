@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/argusxdr/argus/internal/auth"
+	"github.com/argusxdr/argus/internal/httpx"
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 )
@@ -182,8 +183,10 @@ func (h *QueryHandler) handleInviteCreate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Build shareable URL using server.base_url config or Host header fallback.
-	baseURL := fmt.Sprintf("http://%s", r.Host)
+	baseURL := h.cookies.PublicURL
+	if baseURL == "" {
+		baseURL = "http://" + r.Host
+	}
 	inviteURL := fmt.Sprintf("%s/accept-invite?token=%s", baseURL, rawToken)
 
 	writeJSON(w, map[string]interface{}{
@@ -289,7 +292,7 @@ func (h *QueryHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.authService.UserSvc.AuthenticateUser(r.Context(), req.Email, req.Password, getIP(r))
+	user, err := h.authService.UserSvc.AuthenticateUser(r.Context(), req.Email, req.Password, httpx.RequestIP(r))
 	if errors.Is(err, auth.ErrInvalidCredentials) {
 		// The reason is for the log only, or anybody could find out who has an account
 		h.log.Info("login refused", zap.Error(err))
@@ -328,31 +331,23 @@ func (h *QueryHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 // if there is an error.
 func (h *QueryHandler) startSession(w http.ResponseWriter, r *http.Request, authenticated *auth.User) (string, *auth.User, error) {
 	refreshToken, sess, user, err := h.authService.SessionMgr.CreateSession(
-		r.Context(), authenticated, r.UserAgent(), getIP(r))
+		r.Context(), authenticated, r.UserAgent(), httpx.RequestIP(r))
 	if err != nil {
 		return "", nil, err
 	}
-	accessToken, err := h.issueTokens(w, r, user, sess, refreshToken)
+	accessToken, err := h.issueTokens(w, user, sess, refreshToken)
 	return accessToken, user, err
 }
 
 // issueTokens sets the refresh cookie and returns an access token.
-func (h *QueryHandler) issueTokens(w http.ResponseWriter, r *http.Request, user *auth.User, sess *auth.Session, refreshToken string) (string, error) {
+func (h *QueryHandler) issueTokens(w http.ResponseWriter, user *auth.User, sess *auth.Session, refreshToken string) (string, error) {
 	perms := auth.NewPermissionChecker().GetPermissionsForRole(user.Role)
 	accessToken, err := h.authService.TokenMgr.IssueAccessToken(
 		user.ID, user.Email, user.DisplayName, user.Role, perms, sess.ID)
 	if err != nil {
 		return "", err
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "refresh_token",
-		Value:    refreshToken,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   r.TLS != nil,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   max(1, int(sess.ExpiresAt-time.Now().Unix())),
-	})
+	http.SetCookie(w, h.cookies.RefreshCookie(refreshToken, time.Until(time.Unix(sess.ExpiresAt, 0))))
 	return accessToken, nil
 }
 
@@ -385,7 +380,7 @@ func (h *QueryHandler) completeLogin(w http.ResponseWriter, r *http.Request, aut
 		return
 	}
 	if h.authService.AuditLog != nil {
-		h.authService.AuditLog.LogLogin(r.Context(), user.ID, true, getIP(r))
+		h.authService.AuditLog.LogLogin(r.Context(), user.ID, true, httpx.RequestIP(r))
 	}
 	writeJSON(w, loginResponse{
 		AccessToken: accessToken,
@@ -400,13 +395,13 @@ func (h *QueryHandler) handleRefreshToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	cookie, err := r.Cookie("refresh_token")
-	if err != nil || cookie.Value == "" {
+	token := h.cookies.ReadRefresh(r)
+	if token == "" {
 		jsonError(w, "missing refresh token", http.StatusUnauthorized)
 		return
 	}
 
-	next, sess, user, err := h.authService.SessionMgr.Refresh(r.Context(), cookie.Value)
+	next, sess, user, err := h.authService.SessionMgr.Refresh(r.Context(), token)
 	if errors.Is(err, auth.ErrSessionInvalid) {
 		var reused *auth.RefreshTokenReusedError
 		if errors.As(err, &reused) {
@@ -420,7 +415,7 @@ func (h *QueryHandler) handleRefreshToken(w http.ResponseWriter, r *http.Request
 		h.serverError(w, "refresh failed", err)
 		return
 	}
-	accessToken, err := h.issueTokens(w, r, user, sess, next)
+	accessToken, err := h.issueTokens(w, user, sess, next)
 	if err != nil {
 		h.serverError(w, "failed to issue access token", err)
 		return
@@ -432,17 +427,20 @@ func (h *QueryHandler) handleRefreshToken(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// handleLogout ends the session of the refresh cookie, and that of the access token
+// if there is a valid one. It needs only one of them, as an access token has often
+// expired by the time somebody signs out. Each proves that the session is theirs.
+// POST /api/v1/auth/logout — no login required.
 func (h *QueryHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// 200 whether or not there was a session, so as not to reveal it. But if one
 	// may go on, the user has to know.
 	var failed error
 	if h.authAvailable() {
-		if cookie, err := r.Cookie("refresh_token"); err == nil && cookie.Value != "" {
-			failed = h.authService.SessionMgr.RevokeByRefreshToken(r.Context(), cookie.Value)
+		if token := h.cookies.ReadRefresh(r); token != "" {
+			failed = h.authService.SessionMgr.RevokeByRefreshToken(r.Context(), token)
 		}
 		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), auth.BearerScheme+" "); ok && failed == nil {
-			// An expired token will do: it still names the session to end
-			if claims, err := h.authService.TokenMgr.VerifyTokenSignature(token); err == nil && claims.SessionID != "" {
+			if claims, err := h.authService.TokenMgr.VerifyAccessToken(token); err == nil {
 				err := h.authService.SessionMgr.Revoke(r.Context(), claims.UserID, claims.SessionID)
 				if err != nil && !errors.Is(err, auth.ErrSessionInvalid) {
 					failed = err
@@ -451,108 +449,22 @@ func (h *QueryHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	http.SetCookie(w, &http.Cookie{
-		Name:   "refresh_token",
-		Value:  "",
-		Path:   "/",
-		MaxAge: -1,
-	})
 	if failed != nil {
+		// The cookie stays, because trying again needs it to end the session
 		h.serverError(w, "logout failed", failed)
 		return
 	}
+	http.SetCookie(w, h.cookies.ClearRefreshCookie())
 	writeJSON(w, map[string]string{"status": "logged out"})
 }
 
 // ---- helpers ----
 
-func getIP(r *http.Request) string {
-	var ip string
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		ip = xff
-	} else if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		ip = xri
-	} else {
-		ip = r.RemoteAddr
-	}
-
-	// Safeguard against empty IP
-	if len(ip) == 0 {
-		return ""
-	}
-
-	// Strip port from IP:port format (required for PostgreSQL INET type)
-	// Format is "IP:port", we only want the IP
-	if idx := lastIndexOf(ip, ':'); idx > 0 {
-		// Check if it's IPv6 (has multiple colons)
-		if countChar(ip, ':') > 1 {
-			// IPv6 address in brackets like [::1]:port, strip port
-			if ip[0] == '[' && idx > 1 {
-				return ip[1 : idx-1]
-			}
-			// IPv6 without brackets, return as-is
-			return ip
-		}
-		// IPv4 address, strip port
-		return ip[:idx]
-	}
-	return ip
-}
-
-// Helper functions for IP parsing
-func lastIndexOf(s string, c byte) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
-}
-
-func countChar(s string, c byte) int {
-	count := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			count++
-		}
-	}
-	return count
-}
-
-func (h *QueryHandler) handleCSRFToken(w http.ResponseWriter, r *http.Request) {
-	// This handler is called AFTER CSRFMiddleware has set the cookie and header
-	// Extract the csrf_token cookie or generate one if absent
-	cookie, err := r.Cookie("csrf_token")
-	var tokenValue string
-
-	if err != nil || cookie.Value == "" {
-		// Generate new token
-		token, err := auth.GenerateCSRFToken()
-		if err != nil {
-			jsonError(w, "csrf token generation failed", http.StatusInternalServerError)
-			return
-		}
-		tokenValue = token
-
-		// Set cookie
-		http.SetCookie(w, &http.Cookie{
-			Name:     "csrf_token",
-			Value:    tokenValue,
-			Path:     "/api/v1/auth",
-			HttpOnly: false,
-			Secure:   r.TLS != nil,
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   12 * 3600,
-		})
-	} else {
-		tokenValue = cookie.Value
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{
-		"csrf_token": tokenValue,
-	})
+// handleCSRFToken returns the token that CSRFMiddleware has put in the header, and
+// in the cookie if there was none.
+// GET /api/v1/auth/csrf-token
+func (h *QueryHandler) handleCSRFToken(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, map[string]string{"csrf_token": w.Header().Get("X-CSRF-Token")})
 }
 
 // writeJSON serialises v as JSON with 200 OK. Used by handlers that always succeed.
