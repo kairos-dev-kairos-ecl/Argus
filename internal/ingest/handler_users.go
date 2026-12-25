@@ -44,7 +44,7 @@ func (h *QueryHandler) handleCreateUser(w http.ResponseWriter, r *http.Request) 
 
 	var req createUserRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 

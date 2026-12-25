@@ -85,7 +85,7 @@ const activeAdmins = `SELECT count(*) FROM users WHERE role = 'admin' AND status
 
 func (e *mfaEnv) invite(email, role string, by uuid.UUID) string {
 	e.t.Helper()
-	raw, _, err := auth.NewInviteService(auth.NewPgInviteStore(e.db), nil).CreateInvite(context.Background(), email, role, by)
+	raw, _, err := auth.NewInviteService(auth.NewPgInviteStore(auth.Limited(e.db)), nil).CreateInvite(context.Background(), email, role, by)
 	require.NoError(e.t, err)
 	return raw
 }
@@ -95,8 +95,7 @@ func (e *mfaEnv) invite(email, role string, by uuid.UUID) string {
 var setters = map[string]func(e *mfaEnv, password string) *httptest.ResponseRecorder{
 	"setup": func(e *mfaEnv, password string) *httptest.ResponseRecorder {
 		e.exec(`DELETE FROM users`)
-		return e.send("POST", "/api/v1/auth/setup", "", toJSON(e.t, map[string]string{"email": "new@example.com",
-			"password": password, "display_name": "A", "instance_name": "i", "app_name": "a"}))
+		return e.setUp(map[string]string{"password": password})
 	},
 	"invite": func(e *mfaEnv, password string) *httptest.ResponseRecorder {
 		return e.send("POST", "/api/v1/invite/"+e.invite("new@example.com", auth.RoleViewer, e.userID)+"/accept", "",

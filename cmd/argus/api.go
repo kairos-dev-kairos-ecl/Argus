@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rsa"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -29,12 +28,10 @@ import (
 	"github.com/argusxdr/argus/internal/notify"
 	"github.com/argusxdr/argus/internal/resilience"
 	"github.com/argusxdr/argus/internal/secrets"
+	httpserver "github.com/argusxdr/argus/internal/server"
 	"github.com/argusxdr/argus/internal/storage"
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -74,6 +71,10 @@ func init() {
 	viper.BindEnv("server.public_url", "ARGUS_SERVER_PUBLIC_URL")
 	viper.BindEnv("server.trusted_proxies", "ARGUS_SERVER_TRUSTED_PROXIES")
 
+	// Where metrics are served, to anybody who can reach it
+	viper.BindEnv("server.metrics.addr", "ARGUS_SERVER_METRICS_ADDR")
+	viper.SetDefault("server.metrics.addr", "127.0.0.1:9091")
+
 	// Database flags
 	apiCmd.Flags().String("clickhouse-dsn", "localhost:9000", "ClickHouse address (host:port)")
 	viper.BindEnv("database.clickhouse.dsn", "ARGUS_DATABASE_CLICKHOUSE_DSN")
@@ -104,7 +105,7 @@ func init() {
 	viper.BindEnv("redis.addr", "ARGUS_REDIS_ADDR")
 
 	// Logging flags
-	apiCmd.Flags().Bool("dev", false, "Enable development logging (more verbose)")
+	apiCmd.Flags().Bool("dev", false, "Development mode: more verbose logging, and requests from the Vite server on localhost:5173 are allowed")
 
 	// Kairos flags (optional — leave empty to disable)
 	apiCmd.Flags().String("kairos-endpoint", "", "Kairos policy engine endpoint (empty = disabled)")
@@ -219,6 +220,19 @@ func addressSettings() (publicURL string, trustedProxies []string, err error) {
 	return publicURL, trustedProxies, nil
 }
 
+// setupAddress returns where to open the setup page: at the public URL if there is
+// one, or else where the server listens.
+func setupAddress(publicURL, httpAddr string) string {
+	if publicURL == "" {
+		host, port, err := net.SplitHostPort(httpAddr)
+		if ip := net.ParseIP(host); err == nil && (host == "" || (ip != nil && ip.IsUnspecified())) {
+			httpAddr = net.JoinHostPort("localhost", port) // it listens on every address
+		}
+		publicURL = "http://" + httpAddr
+	}
+	return publicURL + "/setup"
+}
+
 // runAPI starts the Argus query API subsystem only.
 // It does not start without its keys and PostgreSQL, which authentication needs.
 // Per P3 (Graceful Degradation): starts even when ClickHouse is unavailable.
@@ -230,7 +244,8 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	// Initialize logging
-	log, err := newLogger(viper.GetBool("logging.dev"))
+	dev := viper.GetBool("logging.dev")
+	log, err := newLogger(dev)
 	if err != nil {
 		return fmt.Errorf("failed to create logger: %w", err)
 	}
@@ -261,6 +276,14 @@ func runAPI(cmd *cobra.Command, args []string) error {
 		log.Warn("server.trusted_proxies has large ranges. Everybody in them can forge their address, and so "+
 			"avoid the rate limits: list only the addresses of the proxies", zap.Strings("ranges", broad))
 	}
+	if dev {
+		log.Warn("--dev is on: pages from the Vite development server on localhost:5173 may call the API. " +
+			"Do not use it for a server that others can reach")
+	}
+	metricsAddr := strings.TrimSpace(viper.GetString("server.metrics.addr"))
+	if _, port, err := net.SplitHostPort(metricsAddr); err != nil || port == "" {
+		return errors.New("server.metrics.addr must be a host and a port, such as 127.0.0.1:9091")
+	}
 	breached, err := newBreachChecker(log)
 	if err != nil {
 		return err
@@ -290,6 +313,16 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	apiKeyStore := auth.NewPgAPIKeyStore(pgPool)
 	sessionStore := auth.NewPgSessionStore(pgPool, idle)
 	sessions := auth.NewSessionChecker(sessionStore, userStore, auth.SessionCacheTTL)
+	setupStore, setupCode := auth.NewPgSetupStore(pgPool), ""
+	hasUsers, err := setupStore.HasUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot tell whether setup is done: %w", err)
+	}
+	if !hasUsers {
+		if setupCode, err = auth.NewSetupCode(); err != nil {
+			return err
+		}
+	}
 	authSvc := &ingest.AuthService{
 		UserSvc:     userSvc,
 		UserStore:   userStore,
@@ -299,6 +332,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 		TokenMgr:    auth.NewTokenManager(auth.TokenConfig{PrivateKey: jwtKey, PublicKey: &jwtKey.PublicKey}),
 		AuditLog:    auth.NewAuditLogger(auth.NewPgAuditStore(pgPool)),
 		APIKeyStore: apiKeyStore,
+		Setup:       auth.NewSetupManager(userSvc, setupStore, setupCode),
 	}
 
 	// Connect to ClickHouse — non-fatal (P3: graceful degradation)
@@ -307,7 +341,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 
 	var ch *storage.ClickHouse
 	var chErr error
-	ch, chErr = storage.NewClickHouse(ctx, chDSN)
+	ch, chErr = storage.NewClickHouse(ctx, chDSN, log)
 	if chErr != nil {
 		log.Warn("ClickHouse unavailable — starting in degraded mode; queries will return 503",
 			zap.Error(chErr))
@@ -386,7 +420,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	redisAddr := viper.GetString("redis.addr")
 	var redisClient *redis.Client
 	if redisAddr != "" {
-		redisClient = redis.NewClient(&redis.Options{Addr: redisAddr})
+		redisClient = redis.NewClient(&redis.Options{Addr: redisAddr, ContextTimeoutEnabled: true})
 		if pingErr := redisClient.Ping(ctx).Err(); pingErr != nil {
 			log.Warn("Redis unavailable — dedup and incident correlation disabled", zap.Error(pingErr))
 			redisClient = nil
@@ -461,75 +495,6 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	}()
 	// ── End detection engine wiring ──────────────────────────────────────────
 
-	// Build router
-	httpAddr := viper.GetString("server.http.addr")
-	r := chi.NewRouter()
-
-	// Middleware
-	r.Use(middleware.RequestID)
-	r.Use(httpx.ClientIP(trustedProxies))
-	r.Use(httpx.WarnProxies(trustedProxies, log))
-	r.Use(middleware.Recoverer)
-
-	// CORS middleware for development (allow localhost:5173)
-	r.Use(func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Allow requests from localhost:5173 (Vite dev server)
-			origin := r.Header.Get("Origin")
-			if origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173" {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-CSRF-Token")
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Max-Age", "3600")
-			}
-
-			// Handle preflight requests
-			if r.Method == http.MethodOptions {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-
-			next.ServeHTTP(w, r)
-		})
-	})
-
-	// Auth middleware on protected routes
-	r.Use(auth.AuthMiddleware(auth.MiddlewareConfig{
-		TokenManager: authSvc.TokenMgr,
-		Sessions:     authSvc.Sessions,
-		Logger:       log,
-		ExcludedPaths: map[string]bool{
-			// Health and observability (always public)
-			"/health":  true,
-			"/metrics": true,
-			// Setup status check + setup endpoint (public until first admin created)
-			"/api/v1/setup/status": true,
-			"/api/v1/setup":        true,
-			// Unauthenticated auth entry points
-			"/api/v1/auth/login":         true,
-			"/api/v1/auth/refresh":       true,
-			"/api/v1/auth/mfa/challenge": true,
-			"/api/v1/auth/csrf-token":    true,
-			// Ends the session of the refresh cookie; the access token may have expired
-			"/api/v1/auth/logout": true,
-			// Signal ingest (protected by API key, not JWT)
-			"/v1/signals":        true,
-			"/v1/signals/stream": true,
-			"/v1/schema/signals": true,
-		},
-		// Invite routes have path parameters — use prefix exclusion
-		ExcludedPrefixes: []string{
-			"/api/v1/invite/",
-		},
-	}))
-
-	// Health endpoint — always available, reports component status
-	r.Get("/health", makeHealthHandler(ch, pgPool, redisClient, log))
-
-	// Prometheus metrics
-	r.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
-
 	// Without Redis the handler counts by itself
 	if redisAddr != "" {
 		limiter := resilience.NewFallbackLimiter(redisAddr, log)
@@ -538,21 +503,48 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	}
 	queryHandler.SetCookies(httpx.CookiePolicy{PublicURL: publicURL})
 
-	// Query API — returns 503 on individual endpoints when ClickHouse unavailable
-	queryHandler.RegisterRoutes(r)
+	checks := map[string]func(context.Context) error{"clickhouse": nil, "postgres": pgPool.Ping, "redis": nil}
+	if ch != nil {
+		checks["clickhouse"] = ch.Ping
+	}
+	if redisClient != nil {
+		checks["redis"] = func(ctx context.Context) error { return redisClient.Ping(ctx).Err() }
+	}
 
-	// Signal Broadcaster and WebSocket streaming (create first so HTTP receiver can use it)
+	routerCfg := httpserver.Config{
+		Tokens:         authSvc.TokenMgr,
+		Sessions:       authSvc.Sessions,
+		APIKeys:        apiKeyStore,
+		TrustedProxies: trustedProxies,
+		PublicURL:      publicURL,
+		Dev:            dev,
+		Log:            log,
+	}
+
+	// Live stream of signals
 	broadcaster := ingest.NewSignalBroadcaster()
 	go broadcaster.Run(ctx)
-	wsHandler := ingest.NewWebSocketHandler(broadcaster, log)
-	wsHandler.RegisterRoutes(r)
+	wsHandler := ingest.NewWebSocketHandler(ctx, broadcaster, ingest.StreamConfig{
+		Tokens: authSvc.TokenMgr,
+		// Not the one of the router: its cache would add to how long a session that
+		// another process ends can stream
+		Sessions:     auth.NewSessionChecker(sessionStore, userStore, 0),
+		PublicURL:    routerCfg.PublicURL,
+		ExtraOrigins: routerCfg.TrustedOrigins(),
+		Metrics:      metrics.NewStream(reg),
+	}, log)
 
-	// HTTP Signal Ingest Receiver (add to query API for full functionality)
+	// Signal ingest. The route is there without ClickHouse too, and answers 503
+	ingestReg := prometheus.NewRegistry()
+	ingestMetrics := metrics.NewIngest(ingestReg)
+	storageMetrics := metrics.NewStorage(ingestReg)
+	postSignals := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"storage unavailable"}`))
+	}
+	stopIngest := func() {}
 	if ch != nil {
-		// Create ingest-specific metrics registry
-		ingestReg := prometheus.NewRegistry()
-		ingestMetrics := metrics.NewIngest(ingestReg)
-
 		// Create ingest queue for signal batching
 		queueCapacity := viper.GetInt("ingest.queue.capacity")
 		if queueCapacity <= 0 {
@@ -569,74 +561,67 @@ func runAPI(cmd *cobra.Command, args []string) error {
 		if batchInterval <= 0 {
 			batchInterval = 2 * time.Second
 		}
-		storageMetrics := metrics.NewStorage(ingestReg)
 		batchWriter, err := storage.NewBatchWriter(ctx, ch, batchSize, batchInterval, storageMetrics, log)
 		if err != nil {
 			log.Warn("failed to create batch writer for HTTP ingest", zap.Error(err))
 		} else {
 			// Start drain worker to process queued signals
 			go storage.DrainWorker(ctx, queue, batchWriter, log)
+			stopIngest = func() { closeIngest(queue, batchWriter, log) }
+			postSignals = ingest.NewHTTPReceiver(queue, ingestMetrics, broadcaster, log).HandlePostSignals
 		}
+	}
 
-		// Create auth validator for API key validation
-		// Support test mode (ARGUS_TEST_MODE=true) for validation harness
-		var authValidator *ingest.AuthValidator
-		if os.Getenv("ARGUS_TEST_MODE") == "true" {
-			testKeys := map[string]string{
-				"test-signal-api-key-validation-harness": "test-app",
-			}
-			authValidator = ingest.NewTestAuthValidator(log, testKeys)
-			log.Info("auth validator in TEST MODE — using hardcoded test keys")
-		} else {
-			authValidator = ingest.NewAuthValidator(pg, log)
-		}
-
-		// Create HTTP receiver for signal ingest
-		httpReceiver := ingest.NewHTTPReceiver(queue, authValidator, ingestMetrics, broadcaster, log)
-
-		httpReceiver.SetAPIKeyStore(apiKeyStore)
-
-		// Create token bucket rate limiter for signal ingest (per API key)
-		ingestLimiter := resilience.NewAPIKeyTokenBucketLimiter(10000, 100)
-
-		// Mount API key middleware on signal ingest endpoints
-		// Routes requiring signals:write scope
-		r.Route("/v1", func(r chi.Router) {
-			r.Group(func(r chi.Router) {
-				r.Use(auth.APIKeyMiddleware(apiKeyStore, "signals:write"))
-				r.Use(ingestLimiter.Middleware()) // Rate limit after auth
-				r.Post("/signals", httpReceiver.HandlePostSignals)
-			})
-			// Route requiring signals:read scope
-			r.Group(func(r chi.Router) {
-				r.Use(auth.APIKeyMiddleware(apiKeyStore, "signals:read"))
-				r.Get("/schema/signals", queryHandler.HandleGetSignalSchema)
-			})
-		})
-
-		// Register HTTP receiver routes (skips /v1/signals if apiKeyStore is set)
-		httpReceiver.RegisterRoutes(r)
-
-		// Register ingest metrics endpoint
-		r.Handle("/metrics/ingest", promhttp.HandlerFor(ingestReg, promhttp.HandlerOpts{Registry: ingestReg}))
+	handler, err := newRouter(routerCfg, queryHandler, wsHandler, postSignals, httpserver.NewHealth(checks, log)).Build()
+	if err != nil {
+		return err
 	}
 
 	// Bind listener first so we know the port is available before logging
+	httpAddr := viper.GetString("server.http.addr")
 	ln, err := net.Listen("tcp", httpAddr)
 	if err != nil {
 		return fmt.Errorf("failed to bind %s: %w", httpAddr, err)
 	}
 
-	httpServer := &http.Server{
-		Handler:      r,
+	// Metrics need no login, so they have a listener that is local by default
+	metricsLn, err := net.Listen("tcp", metricsAddr)
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("server.metrics.addr: %w", err)
+	}
+	metricsServer := &http.Server{
+		Handler:      httpserver.NewMetricsHandler(reg, ingestReg),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
 
+	httpServer := &http.Server{
+		Handler:      handler,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	// Shutdown does not wait for the live streams, so end them and wait below
+	httpServer.RegisterOnShutdown(wsHandler.Stop)
+
 	// Log AFTER bind succeeds — no more "listening" before the port is actually held
 	log.Info("HTTP server listening", zap.String("addr", httpAddr))
+	log.Info("metrics listening", zap.String("addr", metricsLn.Addr().String()))
+	if setupCode != "" {
+		// The only place where the code ever goes. Whoever reads it can become the admin
+		log.Info("there are no users yet: open the address and enter the setup code to create the first admin. "+
+			"The code is for this server only, until its next start",
+			zap.String("address", setupAddress(publicURL, httpAddr)), zap.String("setup_code", setupCode))
+	}
 
+	go func() {
+		if err := metricsServer.Serve(metricsLn); err != nil && err != http.ErrServerClosed {
+			log.Error("metrics server error", zap.Error(err))
+		}
+	}()
 	go func() {
 		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Error("http server error", zap.Error(err))
@@ -652,86 +637,31 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 	httpServer.Shutdown(shutdownCtx)
+	wsHandler.Stop() // it may have only just started to run
+	wsHandler.Wait(2 * time.Second)
+	stopIngest()
+	metricsServer.Shutdown(shutdownCtx)
 	log.Info("query API subsystem stopped")
 	return nil
 }
 
-// makeHealthHandler returns a component-level health handler (Step 1.6 from build prompt).
-// Always returns 200 — clients check "status" field for degraded/healthy.
-func makeHealthHandler(ch *storage.ClickHouse, pgPool *pgxpool.Pool, redisClient *redis.Client, log *zap.Logger) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		defer cancel()
+// newRouter returns every route of the server. There is no other way to add one.
+func newRouter(cfg httpserver.Config, query *ingest.QueryHandler, ws *ingest.WebSocketHandler,
+	postSignals http.HandlerFunc, health *httpserver.Health) *httpserver.Router {
+	router := httpserver.New(cfg)
+	query.RegisterRoutes(router)
 
-		type componentHealth struct {
-			Status    string `json:"status"`
-			LatencyMs int64  `json:"latency_ms,omitempty"`
-			Error     string `json:"error,omitempty"`
-		}
+	router.Handle("GET", "/health", httpserver.Public(), http.HandlerFunc(health.ServeStatus))
+	router.Handle("GET", "/api/v1/health/details", httpserver.Permission(auth.PermConfigRead), http.HandlerFunc(health.ServeDetails))
 
-		overall := "healthy"
+	// A browser cannot send a header with a WebSocket, so checking who is there is up
+	// to the handler
+	stream := chi.NewRouter()
+	ws.RegisterRoutes(stream)
+	router.Handle("GET", "/v1/signals/stream", httpserver.HandlerAuthenticates(), stream)
 
-		// ClickHouse check
-		chComp := componentHealth{Status: "unknown"}
-		if ch == nil {
-			chComp = componentHealth{Status: "unhealthy", Error: "not configured"}
-			overall = "degraded"
-		} else {
-			start := time.Now()
-			if err := ch.Ping(ctx); err != nil {
-				chComp = componentHealth{Status: "unhealthy", Error: err.Error()}
-				overall = "degraded"
-			} else {
-				chComp = componentHealth{Status: "healthy", LatencyMs: time.Since(start).Milliseconds()}
-			}
-		}
-
-		// PostgreSQL check
-		pgComp := componentHealth{Status: "unknown"}
-		if pgPool == nil {
-			pgComp = componentHealth{Status: "unhealthy", Error: "not configured"}
-			overall = "degraded"
-		} else {
-			start := time.Now()
-			if err := pgPool.Ping(ctx); err != nil {
-				pgComp = componentHealth{Status: "unhealthy", Error: err.Error()}
-				overall = "degraded"
-			} else {
-				pgComp = componentHealth{Status: "healthy", LatencyMs: time.Since(start).Milliseconds()}
-			}
-		}
-
-		// Redis check
-		redisComp := componentHealth{Status: "unknown"}
-		if redisClient == nil {
-			redisComp = componentHealth{Status: "unhealthy", Error: "not configured"}
-			overall = "degraded"
-		} else {
-			start := time.Now()
-			if err := redisClient.Ping(ctx).Err(); err != nil {
-				redisComp = componentHealth{Status: "unhealthy", Error: err.Error()}
-				overall = "degraded"
-			} else {
-				redisComp = componentHealth{Status: "healthy", LatencyMs: time.Since(start).Milliseconds()}
-			}
-		}
-
-		type healthResponse struct {
-			Status     string                     `json:"status"`
-			Components map[string]componentHealth `json:"components"`
-		}
-
-		resp := healthResponse{
-			Status: overall,
-			Components: map[string]componentHealth{
-				"clickhouse": chComp,
-				"postgres":   pgComp,
-				"redis":      redisComp,
-			},
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(resp)
-	}
+	// Token bucket per API key
+	limit := resilience.NewAPIKeyTokenBucketLimiter(10000, 100).Middleware()
+	router.Handle("POST", "/v1/signals", httpserver.APIKey("signals:write"), limit(postSignals))
+	return router
 }

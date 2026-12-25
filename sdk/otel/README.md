@@ -166,6 +166,8 @@ with tracer.start_as_current_span("search") as span:
 }
 ```
 
+The times in this example are old. Argus refuses spans that started more than 90 days ago or more than 24 hours from now.
+
 **Output ArgusSignal:**
 ```protobuf
 signal_id: "1704067200000abc123xyz"

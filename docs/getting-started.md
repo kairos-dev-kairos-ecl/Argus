@@ -59,7 +59,17 @@ Before sending signals, you need an API key with `signals:write` scope.
 
 ### Option A — Admin setup (first run)
 
-On first start, Argus runs a setup wizard at `http://localhost:8080`. Open it in a browser and follow the prompts to create the admin account. The setup flow will generate an initial API key.
+On first start, Argus runs a setup wizard at `http://localhost:8080`. Open it in a browser and follow the prompts to create the admin account. The setup flow will generate an initial API key, for the app whose ID you choose there.
+
+Setup asks for a code, so that a stranger who finds the server first cannot become its admin. As long as there are no users, the server logs the code at every start, in the field `setup_code` next to the address to open:
+
+```json
+{"level":"info", "msg":"there are no users yet: ...", "address":"http://localhost:8080/setup", "setup_code":"..."}
+```
+
+- Every start makes a new code, and only the latest one works.
+- Each server has its own code. If several share a database, start one, finish setup there, and then start the others.
+- Setup ends as soon as there is a user, also if you create the first admin with `argus users create <email> <name> --role admin`. The code is then of no use.
 
 ### Option B — Via CLI
 
@@ -103,7 +113,6 @@ curl -X POST http://localhost:8080/v1/signals \
     "layer":     4,
     "category":  "inference.latency.normal",
     "severity":  "INFO",
-    "timestamp": "2026-05-18T10:00:00Z",
     "source": {
       "app_id": "my-app",
       "host":   "localhost"

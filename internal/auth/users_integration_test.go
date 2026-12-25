@@ -226,11 +226,11 @@ func TestSetRole_ReachesOtherServersIn30Seconds(t *testing.T) {
 			other.SetClock(func() time.Time { return now })
 			_, sess, _, err := auth.NewSessionManager(store, other, 0).CreateSession(ctx, user, "", "")
 			require.NoError(t, err)
-			require.NoError(t, other.Check(ctx, sess.ID, id.String()))
+			require.NoError(t, other.Check(ctx, sess.ID, id.String(), user.Role))
 
 			require.NoError(t, change(id))
 			now = now.Add(30 * time.Second)
-			assert.ErrorIs(t, other.Check(ctx, sess.ID, id.String()), auth.ErrSessionInvalid)
+			assert.ErrorIs(t, other.Check(ctx, sess.ID, id.String(), user.Role), auth.ErrSessionInvalid)
 		})
 	}
 }

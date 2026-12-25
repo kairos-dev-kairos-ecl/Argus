@@ -18,8 +18,8 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/argusxdr/argus/internal/auth"
+	"github.com/argusxdr/argus/internal/server"
 	"github.com/argusxdr/argus/internal/storage"
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,16 +46,44 @@ func (f *fakeQuery) QueryLimit(_ context.Context, id, sql string, limit int) ([]
 	return f.result, f.cut, f.err
 }
 
-// newQueryRouter mounts h behind the JWT middleware, as the API command does,
-// and returns a function that calls it as a user of the given role.
-func newQueryRouter(t *testing.T, h *QueryHandler) func(role, method, path string, body any) *httptest.ResponseRecorder {
+func newTokenManager(t *testing.T) *auth.TokenManager {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	tm := auth.NewTokenManager(auth.TokenConfig{PrivateKey: key, PublicKey: &key.PublicKey})
-	mux := chi.NewRouter()
-	mux.Use(auth.AuthMiddleware(auth.MiddlewareConfig{TokenManager: tm, Sessions: anySession{}}))
-	h.RegisterRoutes(mux)
+	return auth.NewTokenManager(auth.TokenConfig{PrivateKey: key, PublicKey: &key.PublicKey})
+}
+
+// noKeys is an auth.ApiKeyStore without keys. Whatever else is called panics.
+type noKeys struct{ auth.ApiKeyStore }
+
+func (noKeys) GetByHash(context.Context, string) (*auth.APIKey, error) { return nil, nil }
+
+// newRouter returns the routes of h as the API command serves them. What cfg does
+// not have accepts every session and no API key.
+func newRouter(t *testing.T, h *QueryHandler, cfg server.Config) http.Handler {
+	t.Helper()
+	if cfg.Tokens == nil {
+		cfg.Tokens = newTokenManager(t)
+	}
+	if cfg.Sessions == nil {
+		cfg.Sessions = anySession{}
+	}
+	if cfg.APIKeys == nil {
+		cfg.APIKeys = noKeys{}
+	}
+	rt := server.New(cfg)
+	h.RegisterRoutes(rt)
+	handler, err := rt.Build()
+	require.NoError(t, err)
+	return handler
+}
+
+// newQueryRouter mounts h as newRouter does,
+// and returns a function that calls it as a user of the given role.
+func newQueryRouter(t *testing.T, h *QueryHandler) func(role, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	tm := newTokenManager(t)
+	mux := newRouter(t, h, server.Config{Tokens: tm})
 
 	return func(role, method, path string, body any) *httptest.ResponseRecorder {
 		var token string
@@ -96,11 +124,12 @@ func TestQueryAndOverview_Access(t *testing.T) {
 		assert.Equal(t, want.query, call(role, "POST", "/api/v1/query", selectOne).Code, "query as %q", role)
 		assert.Equal(t, want.overview, call(role, "GET", "/api/v1/overview", nil).Code, "overview as %q", role)
 	}
+}
 
-	// Without the JWT middleware, as when Postgres is down, nobody gets in
-	mux := chi.NewRouter()
-	NewQueryHandler(nil, nil, nil).RegisterRoutes(mux)
-	assert.Equal(t, http.StatusUnauthorized, postJSON(t, mux, "/api/v1/query", "", selectOne).Code)
+func TestGetTrace_NoStorage(t *testing.T) {
+	w := newQueryRouter(t, NewQueryHandler(nil, nil, nil))(auth.RoleViewer, "GET", "/api/v1/traces/trace-abc-123", nil)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.JSONEq(t, `{"error":"storage unavailable"}`, w.Body.String())
 }
 
 func TestPostQuery_NotConfigured(t *testing.T) {

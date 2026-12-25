@@ -20,7 +20,12 @@ func TestPermissionMatrix(t *testing.T) {
 	assert.False(t, pc.HasPermission(RoleAnalyst, PermRulesCreate))
 	assert.True(t, pc.HasPermission(RoleAnalyst, PermAlertsRead))
 	assert.True(t, pc.HasPermission(RoleAnalyst, PermAlertsAcknowledge))
-	assert.True(t, pc.HasPermission(RoleAnalyst, PermAuditRead))
+	assert.True(t, pc.HasPermission(RoleAnalyst, PermAPIKeysCreate))
+	assert.False(t, pc.HasPermission(RoleAnalyst, PermAppsManage))
+	// The routes for these have always been for admins only
+	assert.False(t, pc.HasPermission(RoleAnalyst, PermAuditRead))
+	assert.False(t, pc.HasPermission(RoleAnalyst, PermUsersRead))
+	assert.False(t, pc.HasPermission(RoleViewer, PermUsersRead))
 
 	// Viewer should only have read
 	assert.False(t, pc.HasPermission(RoleViewer, PermUsersCreate))

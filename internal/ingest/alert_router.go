@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/argusxdr/argus/internal/detection/engine"
 	"github.com/argusxdr/argus/internal/kairos"
 	"github.com/argusxdr/argus/internal/notify"
@@ -40,12 +41,12 @@ type dispatchSink interface {
 
 // AlertRouter is the post-detection pipeline owner: dedup -> persist -> route -> dispatch.
 type AlertRouter struct {
-	pool               *pgxpool.Pool
-	redis              *redis.Client
-	routing            routingEvaluator
-	dispatcher         dispatchSink
-	log                *zap.Logger
-	suppressThreshold  int
+	pool              *auth.LimitedPool
+	redis             *redis.Client
+	routing           routingEvaluator
+	dispatcher        dispatchSink
+	log               *zap.Logger
+	suppressThreshold int
 }
 
 // NewAlertRouter creates a new alert router.
@@ -54,7 +55,7 @@ func NewAlertRouter(pool *pgxpool.Pool, redisClient *redis.Client, routing routi
 		log = zap.NewNop()
 	}
 	return &AlertRouter{
-		pool:              pool,
+		pool:              auth.Limited(pool),
 		redis:             redisClient,
 		routing:           routing,
 		dispatcher:        dispatcher,

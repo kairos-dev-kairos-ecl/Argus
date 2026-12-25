@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -17,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -34,12 +35,40 @@ import (
 	"github.com/argusxdr/argus/internal/testdb"
 )
 
+// startLimit is how long a server may take to listen or to give up. It is more than
+// the server waits for Postgres.
+const startLimit = 2 * time.Minute
+
 // server is a running argus api.
 type server struct {
-	addr   string
-	output *bytes.Buffer // read it only after exited is closed
-	exited chan struct{}
-	cmd    *exec.Cmd
+	addr    string
+	metrics string // address of the metrics listener
+	output  *logBuffer
+	exited  chan struct{}
+	cmd     *exec.Cmd
+
+	program string
+	home    string
+	env     map[string]string
+	args    []string
+}
+
+// logBuffer can be read while a program writes to it.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // startServer runs the program with nothing from the environment that configures
@@ -47,40 +76,73 @@ type server struct {
 // args it runs argus api.
 func startServer(t *testing.T, program string, env map[string]string, args ...string) *server {
 	t.Helper()
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	s := &server{addr: free.Addr().String(), output: &bytes.Buffer{}, exited: make(chan struct{})}
-	require.NoError(t, free.Close())
+	s := newServer(t, program, env, args...)
+	s.start(t)
+	return s
+}
 
-	home := t.TempDir()
+func newServer(t *testing.T, program string, env map[string]string, args ...string) *server {
+	t.Helper()
 	if len(args) == 0 {
 		args = []string{"api"}
 	}
-	s.cmd = exec.Command(program, args...)
-	s.cmd.Dir = home
-	s.cmd.Stdout, s.cmd.Stderr = s.output, s.output
+	return &server{addr: freePort(t), metrics: freePort(t), output: &logBuffer{},
+		program: program, home: t.TempDir(), env: env, args: args}
+}
+
+func (s *server) start(t *testing.T) {
+	t.Helper()
+	cmd, exited := exec.Command(s.program, s.args...), make(chan struct{})
+	cmd.Dir = s.home
+	cmd.Stdout, cmd.Stderr = s.output, s.output
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(strings.ToUpper(kv), "ARGUS_") {
-			s.cmd.Env = append(s.cmd.Env, kv)
+			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	s.cmd.Env = append(s.cmd.Env, "HOME="+home, "USERPROFILE="+home,
+	cmd.Env = append(cmd.Env, "HOME="+s.home, "USERPROFILE="+s.home,
 		"ARGUS_SERVER_HTTP_ADDR="+s.addr,
+		"ARGUS_SERVER_METRICS_ADDR="+s.metrics,
 		"ARGUS_DATABASE_CLICKHOUSE_DSN=127.0.0.1:1",
 		"ARGUS_REDIS_ADDR=127.0.0.1:1",
-		"ARGUS_DATABASE_POSTGRES_RETRY_FOR=3s",
+		// Long, as a busy machine needs. Tests without Postgres shorten it
+		"ARGUS_DATABASE_POSTGRES_RETRY_FOR=1m",
 		// Never the real service
 		"ARGUS_AUTH_BREACH_CHECK_URL=http://127.0.0.1:1/")
-	for k, v := range env {
-		s.cmd.Env = append(s.cmd.Env, k+"="+v)
+	for k, v := range s.env {
+		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	require.NoError(t, s.cmd.Start())
+	require.NoError(t, cmd.Start())
 	go func() {
-		_ = s.cmd.Wait()
-		close(s.exited)
+		_ = cmd.Wait()
+		close(exited)
 	}()
-	t.Cleanup(s.stop)
-	return s
+	s.cmd, s.exited = cmd, exited
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-exited
+	})
+}
+
+// startAgain starts a server that has exited again, on other ports, if it exited
+// because another program had taken one of its ports.
+func (s *server) startAgain(t *testing.T) bool {
+	t.Helper()
+	output := s.output.String()
+	if !strings.Contains(output, "failed to bind "+s.addr+": ") &&
+		!strings.Contains(output, "server.metrics.addr: listen tcp "+s.metrics+": ") {
+		return false
+	}
+	t.Logf("%s or %s was taken by another program", s.addr, s.metrics)
+	old := s.addr
+	s.addr, s.metrics = freePort(t), freePort(t)
+	for i, arg := range s.args {
+		if arg == old {
+			s.args[i] = s.addr
+		}
+	}
+	s.start(t)
+	return true
 }
 
 func (s *server) stop() {
@@ -96,12 +158,16 @@ func (s *server) listening() bool {
 	return err == nil
 }
 
+// waitUntilListening waits until this server, not another on its port, listens.
 func (s *server) waitUntilListening(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(time.Minute)
-	for !s.listening() {
+	deadline := time.Now().Add(startLimit)
+	for !strings.Contains(s.output.String(), "HTTP server listening") || !s.listening() {
 		select {
 		case <-s.exited:
+			if s.startAgain(t) {
+				continue
+			}
 			t.Fatalf("the server exited: %s", s.output)
 		case <-time.After(50 * time.Millisecond):
 		}
@@ -112,14 +178,36 @@ func (s *server) waitUntilListening(t *testing.T) {
 	}
 }
 
+// setupCode returns the code from the log, which must be on a line with address.
+func (s *server) setupCode(t *testing.T, address string) (code string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for line := range strings.Lines(s.output.String()) {
+			var entry struct {
+				Address string
+				Code    string `json:"setup_code"`
+			}
+			if json.Unmarshal([]byte(line), &entry) == nil && entry.Code != "" {
+				assert.Equal(t, address, entry.Address)
+				code = entry.Code
+			}
+		}
+		return code != ""
+	}, time.Minute, 10*time.Millisecond, "no code in the log")
+	return code
+}
+
 // requireRefusesToStart waits for the server to fail, watching its port, and
 // returns what it printed.
 func (s *server) requireRefusesToStart(t *testing.T) string {
 	t.Helper()
-	deadline := time.After(time.Minute)
+	deadline := time.After(startLimit)
 	for {
 		select {
 		case <-s.exited:
+			if s.startAgain(t) {
+				continue
+			}
 			assert.NotZero(t, s.cmd.ProcessState.ExitCode())
 			return s.output.String()
 		case <-deadline:
@@ -150,7 +238,7 @@ func (p *proxy) open(t *testing.T) {
 	t.Helper()
 	listen := p.addr
 	if listen == "" {
-		listen = "127.0.0.1:0"
+		listen = freePort(t) // nobody takes it while the proxy is cut
 	}
 	ln, err := net.Listen("tcp", listen)
 	require.NoError(t, err)
@@ -244,18 +332,14 @@ func (p *proxy) cut() {
 }
 
 func TestServer(t *testing.T) {
-	program := filepath.Join(t.TempDir(), "argus")
-	if runtime.GOOS == "windows" {
-		program += ".exe"
-	}
-	out, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput()
-	require.NoError(t, err, "%s", out)
+	program := buildProgram(t)
 
 	t.Run("without Postgres", func(t *testing.T) {
 		t.Parallel()
 		began := time.Now()
 		s := startServer(t, program, map[string]string{
-			"ARGUS_DATABASE_POSTGRES_DSN": "postgres://argus:hunter2@127.0.0.1:1/argus"})
+			"ARGUS_DATABASE_POSTGRES_DSN":       "postgres://argus:hunter2@127.0.0.1:1/argus",
+			"ARGUS_DATABASE_POSTGRES_RETRY_FOR": "3s"})
 		output := s.requireRefusesToStart(t)
 		assert.Contains(t, output, "failed to ping postgres")
 		assert.NotContains(t, output, "hunter2")
@@ -350,13 +434,21 @@ func TestServer(t *testing.T) {
 			s.waitUntilListening(t)
 			user := signIn(t, s, dsn)
 			user.from = someAddress // or the rate limits would answer
+			// The server now knows the session, so requests get as far as the handlers
+			require.Equal(t, http.StatusOK, user.sessions())
 
 			p.freeze()
 			// More than the pool has connections
 			var wg sync.WaitGroup
 			for range 25 {
 				for name, send := range map[string]func() int{
-					"refresh": user.refresh, "sessions": user.sessions, "login": func() int { return user.login(nil) }} {
+					"refresh": user.refresh, "sessions": user.sessions, "login": func() int { return user.login(nil) },
+					"rules": user.get("/api/v1/rules"), "alerts": user.get("/api/v1/alerts"),
+					"incident": user.get("/api/v1/incidents/7f1c1b52-7f43-4a6e-9d43-0c1f6f0b7a10"),
+					"apps":     user.get("/api/v1/apps"),
+					"acknowledge": func() int {
+						return user.call("POST", "/api/v1/alerts/7f1c1b52-7f43-4a6e-9d43-0c1f6f0b7a10/acknowledge", "", nil)
+					}} {
 					wg.Go(func() {
 						began := time.Now()
 						assert.Equal(t, http.StatusServiceUnavailable, send(), name)
@@ -448,6 +540,13 @@ func TestServer(t *testing.T) {
 			require.Equal(t, http.StatusUnauthorized, b.login(nil))
 		}
 		p.freeze()
+		for range 2 {
+			began := time.Now()
+			status, _, body := s.send(t, "GET", "/health", "")
+			assert.Equal(t, http.StatusOK, status)
+			assert.JSONEq(t, `{"status":"degraded"}`, body)
+			assert.Less(t, time.Since(began), 3*time.Second)
+		}
 		for i, want := range []int{401, 401, 429} {
 			began := time.Now()
 			assert.Equal(t, want, b.login(nil), "login %d", i+4)
@@ -537,6 +636,165 @@ func TestServer(t *testing.T) {
 			assert.NotContains(t, output, "hunter2")
 		}
 	})
+	t.Run("without a login", func(t *testing.T) {
+		t.Parallel()
+		dsn := testdb.Postgres(t)
+		s := startServer(t, program, map[string]string{"ARGUS_DATABASE_POSTGRES_DSN": dsn})
+		s.waitUntilListening(t)
+		for route, want := range map[string]int{
+			"GET /v1/signals?app_id=a": 401, "GET /v1/schema/signals": 401, "POST /v1/signals": 401,
+			"GET /api/v1/health/details": 401, "GET /api/v1/rules": 401,
+			"GET /metrics": 404, "GET /metrics/ingest": 404, "GET /api/v1/unknown": 404, "GET /v1/unknown": 404,
+			"GET /debug/pprof/": 404, "GET /": 404,
+		} {
+			method, path, _ := strings.Cut(route, " ")
+			status, header, body := s.send(t, method, path, "")
+			assert.Equal(t, want, status, "%s: %s", route, body)
+			assert.Equal(t, "no-store", header.Get("Cache-Control"), route)
+			assert.Equal(t, "nosniff", header.Get("X-Content-Type-Options"), route)
+			assert.Equal(t, "frame-ancestors 'none'", header.Get("Content-Security-Policy"), route)
+			assert.Empty(t, header.Get("Strict-Transport-Security"), route)
+		}
+		status, _, body := s.send(t, "GET", "/health", "")
+		assert.Equal(t, http.StatusOK, status)
+		assert.JSONEq(t, `{"status":"degraded"}`, body)
+
+		user := signIn(t, s, dsn)
+		var details struct {
+			Status     string
+			Components map[string]struct{ Status string }
+		}
+		require.Equal(t, http.StatusOK, user.call("GET", "/api/v1/health/details", "", &details))
+		assert.Equal(t, "degraded", details.Status)
+		assert.Equal(t, "healthy", details.Components["postgres"].Status)
+		assert.Equal(t, "unhealthy", details.Components["clickhouse"].Status)
+
+		for _, path := range []string{"/metrics", "/metrics/ingest"} {
+			resp, err := http.Get("http://" + s.metrics + path)
+			require.NoError(t, err)
+			text, err := io.ReadAll(resp.Body)
+			require.NoError(t, errors.Join(err, resp.Body.Close()))
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Contains(t, string(text), "argus_", path)
+			assert.Equal(t, path == "/metrics", strings.Contains(string(text), "argus_stream_log_lines_dropped_total 0"), path)
+		}
+	})
+	t.Run("first-run setup", func(t *testing.T) {
+		t.Parallel()
+		env := map[string]string{"ARGUS_DATABASE_POSTGRES_DSN": testdb.Postgres(t),
+			"ARGUS_DATABASE_CLICKHOUSE_DSN": testdb.ClickHouse(t)}
+		s := startServer(t, program, env)
+		s.waitUntilListening(t)
+		old := s.setupCode(t, "http://"+s.addr+"/setup")
+		s.stop()
+		s = startServer(t, program, env)
+		s.waitUntilListening(t)
+		code := s.setupCode(t, "http://"+s.addr+"/setup")
+		assert.NotEqual(t, old, code, "after a restart")
+
+		jar, err := cookiejar.New(nil)
+		require.NoError(t, err)
+		b := &browser{server: s, client: http.Client{Jar: jar, Timeout: 15 * time.Second}}
+		b.fetchCSRF(t)
+		setup := func(code string, answer any) int {
+			return b.call("POST", "/api/v1/auth/setup", `{"setup_code":"`+code+`","email":"`+testEmail+`","password":"`+testPassword+
+				`","display_name":"Admin","instance_name":"Test","app_name":"My app","app_id":"my-app"}`, answer)
+		}
+		assert.Equal(t, http.StatusBadRequest, b.call("POST", "/api/v1/auth/setup", "{", nil))
+		assert.Equal(t, http.StatusForbidden, setup(old, nil), "the code from before the restart")
+		var answer struct {
+			APIKey      string `json:"api_key"`
+			AccessToken string `json:"access_token"`
+		}
+		require.Equal(t, http.StatusOK, setup(code, &answer))
+		assert.Equal(t, http.StatusConflict, setup(code, nil))
+
+		signal := `{"signal_id":"s1","trace_id":"t1","timestamp":"` + time.Now().UTC().Format(time.RFC3339) +
+			`","source":{"app_id":"my-app","sdk_version":"1"},"layer":"L10_APPLICATION","category":"test.signal","severity":"INFO"}`
+		status, _, body := s.send(t, "POST", "/v1/signals", signal, "X-Argus-API-Key", answer.APIKey)
+		assert.Equal(t, http.StatusCreated, status, body)
+		b.token = answer.AccessToken
+		assert.Equal(t, http.StatusOK, b.sessions())
+		assert.Equal(t, http.StatusOK, b.refresh())
+		assert.Eventually(t, func() bool {
+			_, _, body := s.send(t, "GET", "/v1/signals?app_id=my-app", "", "Authorization", "Bearer "+b.token)
+			return strings.Contains(body, "s1")
+		}, 20*time.Second, 200*time.Millisecond, "the signal is not there")
+		assert.Equal(t, http.StatusOK, b.login(nil))
+		assert.NotContains(t, s.output.String(), answer.APIKey)
+		assert.Equal(t, 1, strings.Count(s.output.String(), code))
+		s.stop()
+
+		s = startServer(t, program, env)
+		s.waitUntilListening(t)
+		time.Sleep(200 * time.Millisecond)
+		assert.NotContains(t, s.output.String(), "setup_code", "there are users")
+	})
+	t.Run("setup with a public URL", func(t *testing.T) {
+		t.Parallel()
+		s := startServer(t, program, map[string]string{"ARGUS_DATABASE_POSTGRES_DSN": testdb.Postgres(t),
+			"ARGUS_SERVER_PUBLIC_URL": "https://argus.example.com"})
+		s.waitUntilListening(t)
+		s.setupCode(t, "https://argus.example.com/setup")
+	})
+	t.Run("requests from other sites", func(t *testing.T) {
+		t.Parallel()
+		dsn := testdb.Postgres(t)
+		s := startServer(t, program, map[string]string{"ARGUS_DATABASE_POSTGRES_DSN": dsn,
+			"ARGUS_SERVER_PUBLIC_URL": "HTTPS://Argus.Example.com:443"})
+		s.waitUntilListening(t)
+		const vite = "http://localhost:5173"
+		for range 35 { // more than the limit
+			status, _, _ := s.send(t, "POST", "/api/v1/auth/refresh", "", "Sec-Fetch-Site", "cross-site", "Origin", "https://evil.example")
+			require.Equal(t, http.StatusForbidden, status)
+		}
+		for _, headers := range [][]string{{"Sec-Fetch-Site", "cross-site"}, {"Sec-Fetch-Site", "same-site"},
+			{"Origin", "https://evil.example"}, {"Origin", "null"}, {"Origin", vite}} {
+			status, header, _ := s.send(t, "POST", "/api/v1/invite/x/accept", "{}", headers...)
+			assert.Equal(t, http.StatusForbidden, status, headers)
+			assert.Empty(t, header.Get("Access-Control-Allow-Origin"), headers)
+		}
+		// None of that has used up the allowance of this address
+		for _, headers := range [][]string{nil, {"Sec-Fetch-Site", "same-origin"}, {"Origin", "http://" + s.addr},
+			{"Origin", "https://argus.example.com"}} {
+			status, header, _ := s.send(t, "POST", "/api/v1/auth/refresh", "", headers...)
+			assert.Equal(t, http.StatusUnauthorized, status, headers)
+			assert.NotEmpty(t, header.Get("Strict-Transport-Security"))
+		}
+		status, header, _ := s.send(t, "OPTIONS", "/api/v1/auth/login", "", "Origin", vite, "Access-Control-Request-Method", "POST")
+		assert.Equal(t, http.StatusMethodNotAllowed, status)
+		assert.Empty(t, header.Get("Access-Control-Allow-Origin"))
+		status, _, _ = s.send(t, "GET", "/v1/signals/stream", "", "Origin", vite)
+		assert.Equal(t, http.StatusForbidden, status)
+	})
+	t.Run("the Vite server with --dev", func(t *testing.T) {
+		t.Parallel()
+		s := startServer(t, program, map[string]string{"ARGUS_DATABASE_POSTGRES_DSN": testdb.Postgres(t)}, "api", "--dev")
+		s.waitUntilListening(t)
+		const vite = "http://localhost:5173"
+		status, header, _ := s.send(t, "OPTIONS", "/api/v1/auth/login", "", "Origin", vite, "Access-Control-Request-Method", "POST")
+		assert.Equal(t, http.StatusNoContent, status)
+		assert.Equal(t, vite, header.Get("Access-Control-Allow-Origin"))
+		status, header, _ = s.send(t, "POST", "/api/v1/auth/refresh", "", "Origin", vite, "Sec-Fetch-Site", "same-site")
+		assert.Equal(t, http.StatusUnauthorized, status)
+		assert.Equal(t, "true", header.Get("Access-Control-Allow-Credentials"))
+		status, header, _ = s.send(t, "POST", "/api/v1/auth/refresh", "", "Origin", "http://localhost:5174", "Sec-Fetch-Site", "same-site")
+		assert.Equal(t, http.StatusForbidden, status)
+		assert.Empty(t, header.Get("Access-Control-Allow-Origin"))
+		// Not a WebSocket request, so an origin that is accepted gets 400
+		status, _, _ = s.send(t, "GET", "/v1/signals/stream", "", "Origin", vite)
+		assert.Equal(t, http.StatusBadRequest, status)
+		status, _, _ = s.send(t, "GET", "/v1/signals/stream", "", "Origin", "http://localhost:5174")
+		assert.Equal(t, http.StatusForbidden, status)
+	})
+	t.Run("without a usable metrics address", func(t *testing.T) {
+		t.Parallel()
+		for _, addr := range []string{"9091", "127.0.0.1"} {
+			output := startServer(t, program, map[string]string{
+				"ARGUS_DATABASE_POSTGRES_DSN": testdb.Postgres(t), "ARGUS_SERVER_METRICS_ADDR": addr}).requireRefusesToStart(t)
+			assert.Contains(t, output, "server.metrics.addr", addr)
+		}
+	})
 	t.Run("flags win", func(t *testing.T) {
 		t.Parallel()
 		for _, command := range []string{"api", "web"} {
@@ -548,15 +806,13 @@ func TestServer(t *testing.T) {
 			dsn := env["ARGUS_DATABASE_POSTGRES_DSN"]
 			env["ARGUS_DATABASE_POSTGRES_DSN"] = "postgres://127.0.0.1:1/wrong"
 			env["ARGUS_SERVER_HTTP_ADDR"] = "127.0.0.1:1"
-			free, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			addr := free.Addr().String()
-			require.NoError(t, free.Close())
+			addr := freePort(t)
 			s := startServer(t, program, env, command, "--postgres-dsn", dsn, "--http-addr", addr)
 			s.addr = addr
 			s.waitUntilListening(t)
 		}
-		output := startServer(t, program, map[string]string{"ARGUS_DATABASE_POSTGRES_DSN": testdb.Postgres(t)},
+		output := startServer(t, program, map[string]string{"ARGUS_DATABASE_POSTGRES_DSN": testdb.Postgres(t),
+			"ARGUS_DATABASE_POSTGRES_RETRY_FOR": "3s"},
 			"ingest", "--postgres-dsn", "postgres://127.0.0.1:1/from_flag").requireRefusesToStart(t)
 		assert.Contains(t, output, "from_flag")
 	})
@@ -670,6 +926,26 @@ func (b *browser) call(method, path, body string, answer any) int {
 		return 0
 	}
 	return resp.StatusCode
+}
+
+// send sends a request with nothing in it but what it is given.
+func (s *server) send(t *testing.T, method, path, body string, headers ...string) (int, http.Header, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, "http://"+s.addr+path, strings.NewReader(body))
+	require.NoError(t, err)
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	client := http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	answer, err := io.ReadAll(resp.Body)
+	require.NoError(t, errors.Join(err, resp.Body.Close()))
+	return resp.StatusCode, resp.Header, string(answer)
+}
+
+func (b *browser) get(path string) func() int {
+	return func() int { return b.call("GET", path, "", nil) }
 }
 
 func (b *browser) login(answer any) int {

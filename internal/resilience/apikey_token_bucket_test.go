@@ -120,14 +120,14 @@ func TestAPIKeyTokenBucketLimiter_IsolatedBuckets(t *testing.T) {
 			ID:        uuid.New(),
 			UserID:    uuid.New(),
 			Name:      "test-key-1",
-			KeyPrefix: "argus_sk_key1",
+			KeyPrefix: "argus_sk_abc",
 			Scopes:    []string{"signals:write"},
 		}
 		key2 := &auth.APIKey{
 			ID:        uuid.New(),
 			UserID:    uuid.New(),
 			Name:      "test-key-2",
-			KeyPrefix: "argus_sk_key2",
+			KeyPrefix: "argus_sk_abc", // only 3 characters of a prefix are random,
 			Scopes:    []string{"signals:write"},
 		}
 

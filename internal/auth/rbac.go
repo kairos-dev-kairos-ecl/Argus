@@ -28,6 +28,12 @@ const (
 	// Signal permissions
 	PermSignalsRead  = "signals:read"
 	PermQueryExecute = "query:execute"
+
+	// PermAPIKeysCreate is for creating keys. Everybody can list and revoke their own
+	PermAPIKeysCreate = "api_keys:create"
+
+	// PermAppsManage is for apps and their keys
+	PermAppsManage = "apps:manage"
 )
 
 // Role constants
@@ -63,19 +69,20 @@ var PermissionMatrix = map[string][]string{
 		PermAuditRead,
 		PermSignalsRead,
 		PermQueryExecute,
+		PermAPIKeysCreate,
+		PermAppsManage,
 	},
+	// Users and the audit log are for admins only
 	RoleAnalyst: {
-		PermUsersRead,
 		PermRulesRead,
 		PermAlertsRead,
 		PermAlertsAcknowledge,
 		PermConfigRead,
-		PermAuditRead,
 		PermSignalsRead,
 		PermQueryExecute,
+		PermAPIKeysCreate,
 	},
 	RoleViewer: {
-		PermUsersRead,
 		PermRulesRead,
 		PermAlertsRead,
 		PermConfigRead,
@@ -141,6 +148,9 @@ var PermissionDescriptions = map[string]string{
 
 	PermSignalsRead:  "View signals",
 	PermQueryExecute: "Run SQL queries on signals",
+
+	PermAPIKeysCreate: "Create API keys",
+	PermAppsManage:    "Manage apps and their API keys",
 }
 
 // GetPermissionDescription returns a human-readable description for a permission

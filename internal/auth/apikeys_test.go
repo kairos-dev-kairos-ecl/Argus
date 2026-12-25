@@ -56,7 +56,7 @@ func (m *mockApiKeyStore) ListByUser(ctx context.Context, userID uuid.UUID) ([]*
 	return result, nil
 }
 
-func (m *mockApiKeyStore) Revoke(ctx context.Context, id uuid.UUID) error {
+func (m *mockApiKeyStore) Revoke(ctx context.Context, _, id uuid.UUID) error {
 	k, ok := m.byID[id]
 	if ok {
 		now := time.Now()

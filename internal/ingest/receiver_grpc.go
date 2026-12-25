@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/argusxdr/argus/gen/go/argus/v1"
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/argusxdr/argus/internal/metrics"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -39,22 +40,23 @@ func NewGRPCReceiver(queue *Queue, metrics *metrics.Ingest, log *zap.Logger) *GR
 // then closes stream with IngestResponse.
 //
 // Flow:
-//   1. Loop: stream.Recv() → *ArgusSignal (blocks until message arrives or EOF)
-//   2. For each signal: call queue.Enqueue(signal)
-//      - On success: increment accepted counter
-//      - On queue full (ErrQueueFull): increment rejected counter, log at WARN
-//   3. On EOF: return stream.SendAndClose(&IngestResponse{...}) with final counts
-//   4. On other errors: return status.Errorf(codes.Internal, ...)
+//  1. Loop: stream.Recv() → *ArgusSignal (blocks until message arrives or EOF)
+//  2. For each signal: call queue.Enqueue(signal)
+//     - On success: increment accepted counter
+//     - On queue full (ErrQueueFull): increment rejected counter, log at WARN
+//  3. On EOF: return stream.SendAndClose(&IngestResponse{...}) with final counts
+//  4. If a signal names another app than the API key is for, if the key stops working,
+//     or on other errors: end the stream and say how many signals were accepted
 //
 // Do NOT validate signal content here (that is the pipeline validator's job in Phase 3).
 // Do NOT write to ClickHouse here (queue workers do that).
 func (r *GRPCReceiver) StreamSignals(stream v1.IngestService_StreamSignalsServer) error {
 	ctx := stream.Context()
-	appID, ok := AppIDFromContext(ctx)
-	if !ok {
-		// This should not happen if auth interceptor is properly configured
-		appID = "unknown"
+	key, ok := auth.APIKeyFromContext(ctx)
+	if !ok { // the interceptor is missing
+		return status.Error(codes.Unauthenticated, "missing api key")
 	}
+	appID := key.AppID
 
 	batchID := uuid.New().String()
 	startTime := time.Now()
@@ -73,9 +75,13 @@ func (r *GRPCReceiver) StreamSignals(stream v1.IngestService_StreamSignalsServer
 				// Expected end of stream
 				break
 			}
-			// Unexpected error during receive
-			r.log.Error("stream receive error", zap.String("batch_id", batchID), zap.Error(err))
-			return status.Errorf(codes.Internal, "failed to receive signal: %v", err)
+			// It has a status if it comes from gRPC or from the check of the key
+			r.log.Warn("stream ended early", zap.String("batch_id", batchID), zap.String("app_id", appID), zap.Error(err))
+			st, ok := status.FromError(err)
+			if !ok {
+				st = status.New(codes.Internal, "failed to receive signal")
+			}
+			return endStream(st.Code(), st.Message(), acceptedCount)
 		}
 
 		// Validate signal has minimum required fields (signal_id, trace_id)
@@ -86,6 +92,11 @@ func (r *GRPCReceiver) StreamSignals(stream v1.IngestService_StreamSignalsServer
 				Reason:   "signal is nil",
 			})
 			continue
+		}
+
+		if err := BindApp(signal, appID); err != nil {
+			r.log.Warn("signal refused", zap.String("batch_id", batchID), zap.String("app_id", appID), zap.Error(err))
+			return endStream(codes.PermissionDenied, err.Error(), acceptedCount)
 		}
 
 		if signal.SignalId == "" {
@@ -122,7 +133,13 @@ func (r *GRPCReceiver) StreamSignals(stream v1.IngestService_StreamSignalsServer
 					Reason:   "ingest queue full",
 				})
 				// Return ResourceExhausted status to client
-				return status.Errorf(codes.ResourceExhausted, "ingest queue full")
+				return endStream(codes.ResourceExhausted, "ingest queue full", acceptedCount)
+			}
+			if isInvalid(err) {
+				r.log.Warn("signal refused", zap.String("signal_id", signal.SignalId), zap.String("app_id", appID), zap.Error(err))
+				rejectedCount++
+				rejections = append(rejections, &v1.RejectionDetail{SignalId: signal.SignalId, Reason: err.Error()})
+				continue
 			}
 			// Unexpected error during enqueue
 			r.log.Error("enqueue error", zap.String("signal_id", signal.SignalId), zap.Error(err))
@@ -142,10 +159,10 @@ func (r *GRPCReceiver) StreamSignals(stream v1.IngestService_StreamSignalsServer
 
 	// Build response
 	response := &v1.IngestResponse{
-		BatchId:      batchID,
+		BatchId:       batchID,
 		AcceptedCount: acceptedCount,
 		RejectedCount: rejectedCount,
-		Rejections:   rejections,
+		Rejections:    rejections,
 	}
 
 	// Record request duration metric
@@ -167,6 +184,12 @@ func (r *GRPCReceiver) StreamSignals(stream v1.IngestService_StreamSignalsServer
 
 	// Send response and close stream
 	return stream.SendAndClose(response)
+}
+
+// endStream returns the error that ends a stream early. The client gets no
+// IngestResponse then, so it says how many signals were accepted: those stay.
+func endStream(code codes.Code, message string, accepted int32) error {
+	return status.Errorf(code, "%s; %d signals were accepted", message, accepted)
 }
 
 // timestampNow returns the current time as a protobuf Timestamp.

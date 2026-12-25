@@ -12,12 +12,12 @@ import (
 
 // PgMFAStore implements MFAStore on Postgres.
 type PgMFAStore struct {
-	db *limitedPool
+	db *LimitedPool
 }
 
 // NewPgMFAStore creates a new PgMFAStore.
 func NewPgMFAStore(db *pgxpool.Pool) *PgMFAStore {
-	return &PgMFAStore{db: limited(db)}
+	return &PgMFAStore{db: Limited(db)}
 }
 
 // InTx implements MFAStore.

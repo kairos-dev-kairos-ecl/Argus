@@ -24,7 +24,7 @@ import (
 
 func TestPostQuery_RunsAsTheRestrictedUser(t *testing.T) {
 	ctx := context.Background()
-	ch, err := storage.NewClickHouse(ctx, testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"))
+	ch, err := storage.NewClickHouse(ctx, testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"), nil)
 	require.NoError(t, err)
 	defer func() { _ = ch.Close() }()
 	client, err := storage.NewQueryClient(testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_QUERY_DSN"))
@@ -54,7 +54,7 @@ func TestPostQuery_RunsAsTheRestrictedUser(t *testing.T) {
 
 func TestOverview(t *testing.T) {
 	ctx := context.Background()
-	ch, err := storage.NewClickHouse(ctx, testdb.ClickHouse(t))
+	ch, err := storage.NewClickHouse(ctx, testdb.ClickHouse(t), nil)
 	require.NoError(t, err)
 	defer func() { _ = ch.Close() }()
 	call := newQueryRouter(t, NewQueryHandler(ch, nil, nil))
@@ -108,7 +108,7 @@ func TestOverview(t *testing.T) {
 // ClickHouse does not stop these when Argus gives up. Each takes some seconds.
 func TestPostQuery_OneUserCannotBlockOthers(t *testing.T) {
 	ctx := context.Background()
-	ch, err := storage.NewClickHouse(ctx, testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"))
+	ch, err := storage.NewClickHouse(ctx, testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"), nil)
 	require.NoError(t, err)
 	defer func() { _ = ch.Close() }()
 	dsn := testdb.QueryUser(t, testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"))

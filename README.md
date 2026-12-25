@@ -94,7 +94,6 @@ curl -X POST http://localhost:8080/v1/signals \
     "layer":     4,
     "category":  "inference.latency.normal",
     "severity":  "INFO",
-    "timestamp": "2026-05-18T10:00:00Z",
     "source":    {"app_id": "my-app"}
   }'
 # → {"accepted":1,"rejected":0}

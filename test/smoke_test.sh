@@ -125,8 +125,7 @@ for i in {1..5}; do
     "app_id": "smoke-test-app",
     "app_version": "1.0.0",
     "sdk_version": "0.1.0"
-  },
-  "timestamp": "2026-04-07T12:00:00Z"
+  }
 }
 EOF
 )

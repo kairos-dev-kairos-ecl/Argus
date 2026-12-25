@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
+
+	"github.com/argusxdr/argus/internal/auth"
 )
 
 func (h *QueryHandler) handleListIncidents(w http.ResponseWriter, r *http.Request) {
@@ -39,7 +42,7 @@ func (h *QueryHandler) handleListIncidents(w http.ResponseWriter, r *http.Reques
 
 	rows, err := h.alertRouter.pool.Query(r.Context(), query, args...)
 	if err != nil {
-		jsonError(w, "query failed", http.StatusInternalServerError)
+		h.dbError(w, "failed to list incidents", err)
 		return
 	}
 	defer rows.Close()
@@ -65,9 +68,14 @@ func (h *QueryHandler) handleListIncidents(w http.ResponseWriter, r *http.Reques
 			&inc.ID, &inc.Title, &inc.Description, &inc.Severity, &inc.AppID, &inc.Status,
 			&inc.AlertIDs, &inc.CreatedAt, &inc.UpdatedAt, &inc.AcknowledgedAt, &inc.ResolvedAt,
 		); err != nil {
+			h.log.Warn("failed to read a row", zap.Error(err))
 			continue
 		}
 		incidents = append(incidents, inc)
+	}
+	if err := rows.Err(); err != nil {
+		h.dbError(w, "failed to list incidents", err)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -109,8 +117,12 @@ func (h *QueryHandler) handleGetIncident(w http.ResponseWriter, r *http.Request)
 		&inc.ID, &inc.Title, &inc.Description, &inc.Severity, &inc.AppID, &inc.Status,
 		&inc.AlertIDs, &inc.CreatedAt, &inc.UpdatedAt, &inc.AcknowledgedAt, &inc.ResolvedAt,
 	)
-	if err != nil {
+	if notFound(err) {
 		jsonError(w, "incident not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		h.dbError(w, "failed to read incident", err)
 		return
 	}
 
@@ -130,16 +142,15 @@ func (h *QueryHandler) handleAcknowledgeIncident(w http.ResponseWriter, r *http.
 		return
 	}
 
-	result, err := h.alertRouter.pool.Exec(r.Context(), `
+	changed, ok := h.changeAs(w, r, h.alertRouter.pool, auth.PermAlertsAcknowledge, "failed to update incident", `
 		UPDATE incidents
 		SET status = 'acknowledged', acknowledged_at = now(), updated_at = now()
 		WHERE id = $1 AND status = 'open'
 	`, id)
-	if err != nil {
-		jsonError(w, "update failed", http.StatusInternalServerError)
+	if !ok {
 		return
 	}
-	if result.RowsAffected() == 0 {
+	if changed == 0 {
 		jsonError(w, "incident not found or already acknowledged", http.StatusNotFound)
 		return
 	}
@@ -161,16 +172,15 @@ func (h *QueryHandler) handleResolveIncident(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	result, err := h.alertRouter.pool.Exec(r.Context(), `
+	changed, ok := h.changeAs(w, r, h.alertRouter.pool, auth.PermAlertsAcknowledge, "failed to update incident", `
 		UPDATE incidents
 		SET status = 'resolved', resolved_at = now(), updated_at = now()
 		WHERE id = $1 AND status != 'resolved'
 	`, id)
-	if err != nil {
-		jsonError(w, "update failed", http.StatusInternalServerError)
+	if !ok {
 		return
 	}
-	if result.RowsAffected() == 0 {
+	if changed == 0 {
 		jsonError(w, "incident not found or already resolved", http.StatusNotFound)
 		return
 	}

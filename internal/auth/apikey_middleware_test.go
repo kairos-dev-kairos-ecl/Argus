@@ -44,7 +44,7 @@ func (f *fakeApiKeyStore) GetByID(ctx context.Context, id uuid.UUID) (*APIKey, e
 	return nil, nil
 }
 
-func (f *fakeApiKeyStore) Revoke(ctx context.Context, id uuid.UUID) error {
+func (f *fakeApiKeyStore) Revoke(ctx context.Context, _, id uuid.UUID) error {
 	return nil
 }
 

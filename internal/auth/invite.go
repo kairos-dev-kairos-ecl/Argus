@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Invite represents a pending user invitation.
@@ -39,12 +38,12 @@ type InviteStore interface {
 
 // PgInviteStore is a PostgreSQL-backed InviteStore.
 type PgInviteStore struct {
-	pool *limitedPool
+	pool *LimitedPool
 }
 
 // NewPgInviteStore creates a new PgInviteStore.
-func NewPgInviteStore(pool *pgxpool.Pool) *PgInviteStore {
-	return &PgInviteStore{pool: limited(pool)}
+func NewPgInviteStore(pool *LimitedPool) *PgInviteStore {
+	return &PgInviteStore{pool: pool}
 }
 
 const inviteColumns = `i.id, i.email, i.role, i.token_hash, i.invited_by, i.expires_at, i.expires_at <= now(),

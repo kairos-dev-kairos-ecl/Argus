@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
@@ -33,16 +34,16 @@ type EvaluationContext struct {
 // RoutingEngine loads rules from PostgreSQL and evaluates conditions to route alerts.
 // It supports hot-reload: rule updates are picked up without disrupting in-flight alerts.
 type RoutingEngine struct {
-	db        *pgxpool.Pool
-	logger    *zap.Logger
-	mu        sync.RWMutex
-	rules     map[uuid.UUID]*RoutingRule // In-memory cache of routing rules
-	lastSync  time.Time                  // Last time rules were synced from DB
+	db       *auth.LimitedPool
+	logger   *zap.Logger
+	mu       sync.RWMutex
+	rules    map[uuid.UUID]*RoutingRule // In-memory cache of routing rules
+	lastSync time.Time                  // Last time rules were synced from DB
 
 	// Hot-reload configuration
 	syncInterval time.Duration // How often to reload rules from DB
-	stopCh       chan struct{}  // Signal to stop the background sync goroutine
-	syncOnce     sync.Once      // Ensure sync goroutine is started only once
+	stopCh       chan struct{} // Signal to stop the background sync goroutine
+	syncOnce     sync.Once     // Ensure sync goroutine is started only once
 }
 
 // NewRoutingEngine creates a new routing engine backed by PostgreSQL.
@@ -55,7 +56,7 @@ func NewRoutingEngine(db *pgxpool.Pool, logger *zap.Logger) (*RoutingEngine, err
 	}
 
 	engine := &RoutingEngine{
-		db:           db,
+		db:           auth.Limited(db),
 		logger:       logger,
 		rules:        make(map[uuid.UUID]*RoutingRule),
 		syncInterval: 5 * time.Minute, // Reload rules every 5 minutes by default

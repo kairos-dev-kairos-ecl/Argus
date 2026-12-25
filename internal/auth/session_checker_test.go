@@ -18,6 +18,7 @@ type checkerFixture struct {
 	*SessionChecker
 	sess    Session
 	status  string
+	role    string
 	sessErr error
 	userErr error
 	during  func() // runs after a read of the session
@@ -32,7 +33,7 @@ type checkerUsers struct {
 }
 
 func (u checkerUsers) GetUserByID(_ context.Context, id uuid.UUID) (*User, error) {
-	return &User{ID: id, Status: u.f.status}, u.f.userErr
+	return &User{ID: id, Status: u.f.status, Role: u.f.role}, u.f.userErr
 }
 
 func (f *checkerFixture) GetSessionByID(ctx context.Context, id string) (*Session, error) {
@@ -56,7 +57,7 @@ func (f *checkerFixture) TouchSession(context.Context, string) error {
 
 func newChecker() *checkerFixture {
 	now := time.Unix(1_800_000_000, 0)
-	f := &checkerFixture{clock: now, status: "active", sess: Session{
+	f := &checkerFixture{clock: now, status: "active", role: RoleAnalyst, sess: Session{
 		ID: "s1", UserID: uuid.NewString(), LastUsedAt: now.Unix(),
 		ExpiresAt: now.Add(DefaultSessionLifetime).Unix(), IdleExpiresAt: now.Add(DefaultSessionIdle).Unix(),
 	}}
@@ -66,7 +67,7 @@ func newChecker() *checkerFixture {
 }
 
 func (f *checkerFixture) check() error {
-	return f.Check(context.Background(), "s1", f.sess.UserID)
+	return f.Check(context.Background(), "s1", f.sess.UserID, RoleAnalyst)
 }
 
 func TestSessionChecker_CachesValidSessionsFor30Seconds(t *testing.T) {
@@ -85,6 +86,24 @@ func TestSessionChecker_CachesValidSessionsFor30Seconds(t *testing.T) {
 	// A refusal is not cached
 	f.status = "active"
 	assert.NoError(t, f.check())
+}
+
+// The role in a token must not outlive the one in the database, in either
+// direction, even if nothing has ended the session.
+func TestSessionChecker_RoleHasChanged(t *testing.T) {
+	f := newChecker()
+	assert.NoError(t, f.check())
+	f.role = RoleViewer // by another process
+	f.clock = f.clock.Add(SessionCacheTTL)
+	assert.ErrorIs(t, f.check(), ErrSessionInvalid)
+
+	// A new token of the same session has the new role. The old one is not let in
+	// by what is cached for it
+	ctx := context.Background()
+	assert.NoError(t, f.Check(ctx, "s1", f.sess.UserID, RoleViewer))
+	assert.ErrorIs(t, f.check(), ErrSessionInvalid)
+	assert.ErrorIs(t, f.Check(ctx, "s1", f.sess.UserID, ""), ErrSessionInvalid)
+	assert.NoError(t, f.Check(ctx, "s1", f.sess.UserID, RoleViewer))
 }
 
 func TestSessionChecker_Refuses(t *testing.T) {
@@ -107,10 +126,10 @@ func TestSessionChecker_Refuses(t *testing.T) {
 	f := newChecker()
 	assert.NoError(t, f.check())
 	ctx := context.Background()
-	assert.ErrorIs(t, f.Check(ctx, "s1", uuid.NewString()), ErrSessionInvalid, "the cached session of another user")
-	assert.ErrorIs(t, f.Check(ctx, "", f.sess.UserID), ErrSessionInvalid)
-	assert.ErrorIs(t, f.Check(ctx, "s1", ""), ErrSessionInvalid)
-	assert.ErrorIs(t, f.Check(ctx, "s1", "not a UUID"), ErrSessionInvalid)
+	assert.ErrorIs(t, f.Check(ctx, "s1", uuid.NewString(), RoleAnalyst), ErrSessionInvalid, "the cached session of another user")
+	assert.ErrorIs(t, f.Check(ctx, "", f.sess.UserID, RoleAnalyst), ErrSessionInvalid)
+	assert.ErrorIs(t, f.Check(ctx, "s1", "", RoleAnalyst), ErrSessionInvalid)
+	assert.ErrorIs(t, f.Check(ctx, "s1", "not a UUID", RoleAnalyst), ErrSessionInvalid)
 }
 
 func TestSessionChecker_StoreFailureIsNotAnAnswer(t *testing.T) {
@@ -177,7 +196,7 @@ func TestSessionChecker_ForgetsOldSessions(t *testing.T) {
 	f := newChecker()
 	for i := range 100 {
 		f.sess.ID = fmt.Sprint("s", i)
-		assert.NoError(t, f.Check(context.Background(), f.sess.ID, f.sess.UserID))
+		assert.NoError(t, f.Check(context.Background(), f.sess.ID, f.sess.UserID, RoleAnalyst))
 		f.clock = f.clock.Add(time.Second)
 	}
 	assert.Less(t, len(f.valid), 62)

@@ -109,11 +109,10 @@ class OTLPToArgusConverter:
             duration_ms=duration_ms,
         )
 
-        # Set timestamp
-        start_time_seconds = start_time_unix_nano // 1_000_000_000
-        start_time_nanos = start_time_unix_nano % 1_000_000_000
-        signal.timestamp.seconds = start_time_seconds
-        signal.timestamp.nanos = start_time_nanos
+        # Set timestamp. Without a start, Argus uses the time at which it gets the signal
+        if start_time_unix_nano:
+            signal.timestamp.seconds = start_time_unix_nano // 1_000_000_000
+            signal.timestamp.nanos = start_time_unix_nano % 1_000_000_000
 
         # Set source
         source = signal_pb2.Source(

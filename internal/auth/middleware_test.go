@@ -37,7 +37,7 @@ func createTestTokenManager(t *testing.T) *TokenManager {
 // sessionCheck is a SessionValidator that always answers the same.
 type sessionCheck struct{ err error }
 
-func (c sessionCheck) Check(context.Context, string, string) error { return c.err }
+func (c sessionCheck) Check(context.Context, string, string, string) error { return c.err }
 
 // TestRequireAuthWithValidJWT tests successful authentication with a valid JWT
 func TestRequireAuthWithValidJWT(t *testing.T) {

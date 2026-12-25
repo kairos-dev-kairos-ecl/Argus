@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,7 +29,7 @@ func TestStores_GiveUpAfterFiveSeconds(t *testing.T) {
 	t.Cleanup(db.Close)
 	id := insertUser(t, db)
 	users, sessions := auth.NewPgUserStore(db), auth.NewPgSessionStore(db, 0)
-	keys, audit, invites := auth.NewPgAPIKeyStore(db), auth.NewPgAuditStore(db), auth.NewPgInviteStore(db)
+	keys, audit, invites := auth.NewPgAPIKeyStore(db), auth.NewPgAuditStore(db), auth.NewPgInviteStore(auth.Limited(db))
 	userSvc := auth.NewUserService(users, notBreached{})
 	mfa, err := auth.NewMFAService(auth.NewPgMFAStore(db), userSvc, base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	require.NoError(t, err)
@@ -76,6 +77,8 @@ func TestStores_GiveUpAfterFiveSeconds(t *testing.T) {
 		"revoke all":    func(ctx context.Context) error { _, err := sessions.RevokeUserSessions(ctx, userID, ""); return err },
 		"logout":        func(ctx context.Context) error { _, err := sessions.RevokeSessionByToken(ctx, "token"); return err },
 		"API key":       func(ctx context.Context) error { _, err := auth.ValidateAPIKey(ctx, keys, "key"); return err },
+		"new API key":   func(ctx context.Context) error { return keys.Create(ctx, &auth.APIKey{ID: uuid.New(), UserID: id}) },
+		"revoke key":    func(ctx context.Context) error { return keys.Revoke(ctx, id, uuid.New()) },
 		"audit":         func(ctx context.Context) error { return audit.LogEntry(ctx, &auth.AuditLogEntry{ID: uuid.New()}) },
 		"invite": func(ctx context.Context) error {
 			_, err := auth.NewInviteService(invites, userSvc).GetByToken(ctx, "token")
@@ -104,7 +107,7 @@ func TestStores_TellUnavailableFromWrong(t *testing.T) {
 	db := newDB(t)
 	id := insertUser(t, db)
 	userSvc := auth.NewUserService(auth.NewPgUserStore(db), notBreached{})
-	invites := auth.NewInviteService(auth.NewPgInviteStore(db), userSvc)
+	invites := auth.NewInviteService(auth.NewPgInviteStore(auth.Limited(db)), userSvc)
 	ctx := context.Background()
 	users := auth.NewPgUserStore(db)
 	taken := &auth.User{ID: uuid.New(), Email: email(id), Role: "viewer", Status: "active", PasswordHash: "x"}
@@ -121,4 +124,45 @@ func TestStores_TellUnavailableFromWrong(t *testing.T) {
 	assert.ErrorIs(t, users.CreateUser(ctx, taken), auth.ErrAuthUnavailable)
 	_, err = invites.GetByToken(ctx, "unknown")
 	assert.ErrorIs(t, err, auth.ErrAuthUnavailable)
+}
+
+// Whoever loses a permission must not finish a change afterwards that needs it, and
+// must not be told that they have lost it while the change goes on.
+func TestInTxAs_SetAccessWaits(t *testing.T) {
+	db := newDB(t)
+	admin, actor := insertUser(t, db), insertUser(t, db)
+	_, err := db.Exec(context.Background(), `UPDATE users SET role = 'admin' WHERE id = ANY($1)`, []uuid.UUID{admin, actor})
+	require.NoError(t, err)
+	userSvc, pool := auth.NewUserService(auth.NewPgUserStore(db), notBreached{}), auth.Limited(db)
+	nothing := func(context.Context, pgx.Tx) error { return nil }
+
+	inside, leave := make(chan struct{}), make(chan struct{})
+	change, demote := make(chan error, 1), make(chan error, 1)
+	go func() {
+		change <- pool.InTxAs(context.Background(), actor, auth.PermRulesCreate, func(context.Context, pgx.Tx) error {
+			close(inside)
+			<-leave
+			return nil
+		})
+	}()
+	<-inside
+	// Others who only change something do not wait
+	require.NoError(t, pool.InTxAs(context.Background(), admin, auth.PermRulesCreate, nothing))
+	go func() {
+		_, err := userSvc.SetAccess(context.Background(), admin, actor, auth.RoleViewer, "")
+		demote <- err
+	}()
+	select {
+	case err := <-demote:
+		close(leave) // or closing the database waits for the change
+		t.Fatalf("SetAccess did not wait: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(leave)
+	require.NoError(t, <-change)
+	require.NoError(t, <-demote)
+
+	assert.ErrorIs(t, pool.InTxAs(context.Background(), actor, auth.PermRulesCreate, nothing), auth.ErrNotPermitted)
+	assert.NoError(t, pool.InTxAs(context.Background(), actor, auth.PermRulesRead, nothing))
+	assert.ErrorIs(t, pool.InTxAs(context.Background(), uuid.New(), auth.PermRulesRead, nothing), auth.ErrNotPermitted)
 }

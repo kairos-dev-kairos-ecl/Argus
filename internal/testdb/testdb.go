@@ -34,6 +34,10 @@ const (
 	redisOwnedTTL = time.Hour
 )
 
+// adminTimeout is for one step, such as DROP DATABASE, on a server that many tests
+// use at once.
+const adminTimeout = 2 * time.Minute
+
 // redisLockTTL is a variable so that tests can shorten it.
 var redisLockTTL = time.Minute
 
@@ -117,7 +121,7 @@ func rewriteDSN(base, name string) (string, error) {
 
 func requireDatabase(t testing.TB, dsn, name string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), adminTimeout)
 	defer cancel()
 
 	conn, err := pgx.Connect(ctx, dsn)
@@ -141,7 +145,7 @@ func randomHex(t testing.TB) string {
 
 func adminExec(t testing.TB, dsn, statement string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), adminTimeout)
 	defer cancel()
 
 	conn, err := pgx.Connect(ctx, dsn)
@@ -196,7 +200,7 @@ func QueryUser(t testing.TB, dsn string) string {
 
 func clickHouseExec(t testing.TB, dsn, statement string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), adminTimeout)
 	defer cancel()
 
 	opts, err := clickhouse.ParseDSN(dsn)

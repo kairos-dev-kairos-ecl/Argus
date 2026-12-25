@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/argusxdr/argus/gen/go/argus/v1"
 	"github.com/argusxdr/argus/internal/metrics"
@@ -25,11 +26,11 @@ func TestOTLPReceiverMapSpanWithLayerAttribute(t *testing.T) {
 
 	// Create OTLP span with argus.layer attribute
 	span := &tracepb.Span{
-		TraceId:              []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
-		SpanId:               []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
-		Name:                 "test.span",
-		StartTimeUnixNano:    1234567890000000000,
-		EndTimeUnixNano:      1234567890000100000,
+		TraceId:           []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
+		SpanId:            []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+		Name:              "test.span",
+		StartTimeUnixNano: 1234567890000000000,
+		EndTimeUnixNano:   1234567890000100000,
 		Attributes: []*commonpb.KeyValue{
 			{
 				Key: "argus.layer",
@@ -55,7 +56,7 @@ func TestOTLPReceiverMapSpanWithLayerAttribute(t *testing.T) {
 		},
 	}
 
-	signal := receiver.mapSpanToSignal(span, resource)
+	signal := receiver.mapSpanToSignal(span, resource, "test-app")
 
 	assert.NotNil(t, signal)
 	assert.Equal(t, "test-app", signal.Source.AppId)
@@ -67,38 +68,38 @@ func TestOTLPReceiverMapSpanLayerInference(t *testing.T) {
 	receiver := NewOTLPReceiver(nil, nil, zap.NewNop())
 
 	testCases := []struct {
-		name         string
-		spanName     string
+		name          string
+		spanName      string
 		expectedLayer v1.Layer
 	}{
 		{
-			name:         "llm completion",
-			spanName:     "llm.completion",
+			name:          "llm completion",
+			spanName:      "llm.completion",
 			expectedLayer: v1.Layer_L5_OUTPUT_DECODING,
 		},
 		{
-			name:         "rag retrieval",
-			spanName:     "rag.vector_search",
+			name:          "rag retrieval",
+			spanName:      "rag.vector_search",
 			expectedLayer: v1.Layer_L7_RAG_RETRIEVAL,
 		},
 		{
-			name:         "retrieval search",
-			spanName:     "retrieval.search",
+			name:          "retrieval search",
+			spanName:      "retrieval.search",
 			expectedLayer: v1.Layer_L7_RAG_RETRIEVAL,
 		},
 		{
-			name:         "agent tool call",
-			spanName:     "agent.tool_call",
+			name:          "agent tool call",
+			spanName:      "agent.tool_call",
 			expectedLayer: v1.Layer_L8_AGENTS,
 		},
 		{
-			name:         "safety classifier",
-			spanName:     "safety.classifier",
+			name:          "safety classifier",
+			spanName:      "safety.classifier",
 			expectedLayer: v1.Layer_L6_SAFETY,
 		},
 		{
-			name:         "default application",
-			spanName:     "app.request",
+			name:          "default application",
+			spanName:      "app.request",
 			expectedLayer: v1.Layer_L10_APPLICATION,
 		},
 	}
@@ -125,7 +126,7 @@ func TestOTLPReceiverMapSpanLayerInference(t *testing.T) {
 				},
 			}
 
-			signal := receiver.mapSpanToSignal(span, resource)
+			signal := receiver.mapSpanToSignal(span, resource, "test-app")
 			assert.NotNil(t, signal)
 			assert.Equal(t, tc.expectedLayer, signal.Layer)
 		})
@@ -158,7 +159,7 @@ func TestOTLPReceiverMapSpanErrorSeverity(t *testing.T) {
 		},
 	}
 
-	signal := receiver.mapSpanToSignal(span, resource)
+	signal := receiver.mapSpanToSignal(span, resource, "test-app")
 
 	assert.NotNil(t, signal)
 	assert.Equal(t, v1.Severity_HIGH, signal.Severity)
@@ -171,8 +172,8 @@ func TestOTLPReceiverMapSpanDuration(t *testing.T) {
 		TraceId:           []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 		SpanId:            []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
 		Name:              "test.span",
-		StartTimeUnixNano: 1000000000,   // 1 second
-		EndTimeUnixNano:   1100000000,   // 1.1 seconds = 100ms duration
+		StartTimeUnixNano: 1000000000, // 1 second
+		EndTimeUnixNano:   1100000000, // 1.1 seconds = 100ms duration
 	}
 
 	resource := &resourcepb.Resource{
@@ -188,7 +189,7 @@ func TestOTLPReceiverMapSpanDuration(t *testing.T) {
 		},
 	}
 
-	signal := receiver.mapSpanToSignal(span, resource)
+	signal := receiver.mapSpanToSignal(span, resource, "test-app")
 
 	assert.NotNil(t, signal)
 	assert.NotNil(t, signal.DurationMs)
@@ -225,8 +226,8 @@ func TestOTLPReceiverHandleTracesBinary(t *testing.T) {
 								TraceId:           []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 								SpanId:            []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
 								Name:              "test.span",
-								StartTimeUnixNano: 1234567890000000000,
-								EndTimeUnixNano:   1234567890000100000,
+								StartTimeUnixNano: uint64(time.Now().UnixNano()),
+								EndTimeUnixNano:   uint64(time.Now().UnixNano()),
 							},
 						},
 					},
@@ -239,14 +240,14 @@ func TestOTLPReceiverHandleTracesBinary(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(reqBytes))
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(reqBytes)), "test-app")
 	req.Header.Set("Content-Type", "application/x-protobuf")
 
 	// Create response recorder
 	rec := httptest.NewRecorder()
 
 	// Call handler
-	receiver.handleTraces(rec, req)
+	receiver.HandleTraces(rec, req)
 
 	// Verify response
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -286,8 +287,8 @@ func TestOTLPReceiverHandleTracesJSON(t *testing.T) {
 								TraceId:           []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
 								SpanId:            []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
 								Name:              "test.span",
-								StartTimeUnixNano: 1234567890000000000,
-								EndTimeUnixNano:   1234567890000100000,
+								StartTimeUnixNano: uint64(time.Now().UnixNano()),
+								EndTimeUnixNano:   uint64(time.Now().UnixNano()),
 							},
 						},
 					},
@@ -301,14 +302,14 @@ func TestOTLPReceiverHandleTracesJSON(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(reqJSON))
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(reqJSON)), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
 	rec := httptest.NewRecorder()
 
 	// Call handler
-	receiver.handleTraces(rec, req)
+	receiver.HandleTraces(rec, req)
 
 	// Verify response
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -324,14 +325,14 @@ func TestOTLPReceiverHandleTracesMalformedBinary(t *testing.T) {
 	receiver := NewOTLPReceiver(queue, nil, log)
 
 	// Create malformed binary data
-	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader([]byte{0xFF, 0xFE, 0xFD}))
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader([]byte{0xFF, 0xFE, 0xFD})), "test-app")
 	req.Header.Set("Content-Type", "application/x-protobuf")
 
 	// Create response recorder
 	rec := httptest.NewRecorder()
 
 	// Call handler
-	receiver.handleTraces(rec, req)
+	receiver.HandleTraces(rec, req)
 
 	// Verify response is 400
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
@@ -352,7 +353,7 @@ func TestOTLPReceiverMapSpanMissingTraceID(t *testing.T) {
 
 	resource := &resourcepb.Resource{}
 
-	signal := receiver.mapSpanToSignal(span, resource)
+	signal := receiver.mapSpanToSignal(span, resource, "test-app")
 
 	// Should return nil when trace_id is missing
 	assert.Nil(t, signal)
@@ -412,4 +413,3 @@ func TestOTLPReceiverParseSeverity(t *testing.T) {
 		})
 	}
 }
-

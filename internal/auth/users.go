@@ -142,8 +142,7 @@ func (us *UserService) hashPassword(ctx context.Context, password string) (strin
 }
 
 // CreateUser creates an active user. createdByID is who asks for it, and must be
-// an active admin. Only the first-run setup and the command line, where nobody is
-// logged in, may pass nil.
+// an active admin. Only the command line, where nobody is logged in, may pass nil.
 func (us *UserService) CreateUser(ctx context.Context, email, displayName, password, role string, createdByID *uuid.UUID) (*User, error) {
 	user, err := us.newUser(ctx, email, displayName, password, role, createdByID)
 	if err != nil {

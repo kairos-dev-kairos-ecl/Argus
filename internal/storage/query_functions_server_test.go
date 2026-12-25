@@ -13,7 +13,7 @@ import (
 )
 
 func TestQueryFunctions_MatchTheServer(t *testing.T) {
-	ch, err := NewClickHouse(context.Background(), testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"))
+	ch, err := NewClickHouse(context.Background(), testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"), nil)
 	require.NoError(t, err)
 	defer func() { _ = ch.Close() }()
 

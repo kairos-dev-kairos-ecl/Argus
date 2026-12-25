@@ -1,16 +1,20 @@
 package ingest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/argusxdr/argus/internal/auth"
 	"github.com/argusxdr/argus/internal/httpx"
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 )
 
@@ -23,8 +27,9 @@ type AuthService struct {
 	SessionMgr  *auth.SessionManager // starts and ends sessions
 	Sessions    *auth.SessionChecker // checks them; Invalidate after a change that ends some
 	TokenMgr    *auth.TokenManager
-	AuditLog    *auth.AuditLogger // audit logging
-	APIKeyStore auth.ApiKeyStore  // API key store for machine identities
+	AuditLog    *auth.AuditLogger  // audit logging
+	APIKeyStore auth.ApiKeyStore   // API key store for machine identities
+	Setup       *auth.SetupManager // first-run setup
 }
 
 // ---- request/response types ----
@@ -40,12 +45,17 @@ type loginResponse struct {
 	TokenType   string `json:"token_type"`
 }
 
-type setupRequest struct {
-	Email        string `json:"email"`
-	Password     string `json:"password"`
-	DisplayName  string `json:"display_name"`
-	InstanceName string `json:"instance_name"`
-	AppName      string `json:"app_name"`
+type setupResponse struct {
+	User        userResponse `json:"user"`
+	App         setupApp     `json:"app"`
+	APIKey      string       `json:"api_key"`
+	AccessToken string       `json:"access_token,omitempty"`
+}
+
+type setupApp struct {
+	ID    string `json:"id"`
+	AppID string `json:"app_id"`
+	Name  string `json:"name"`
 }
 
 // ---- handlers ----
@@ -53,13 +63,12 @@ type setupRequest struct {
 // handleSetupStatus reports whether first-run setup is still required.
 // GET /api/v1/setup/status — public, no auth required.
 func (h *QueryHandler) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
-	if !h.authAvailable() {
+	if !h.authAvailable() || h.authService.Setup == nil {
 		// No auth service means we can't check — treat as setup not required
 		writeJSON(w, map[string]bool{"needs_setup": false})
 		return
 	}
-	sm := auth.NewSetupManager(h.authService.UserSvc, h.authService.UserStore)
-	needed, err := sm.IsSetupRequired(r.Context())
+	needed, err := h.authService.Setup.IsSetupRequired(r.Context())
 	if err != nil {
 		h.serverError(w, "setup status check failed", err)
 		return
@@ -67,64 +76,50 @@ func (h *QueryHandler) handleSetupStatus(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, map[string]bool{"needs_setup": needed})
 }
 
+// handleSetup creates the first admin, app and API key, and signs the admin in.
+// POST /api/v1/auth/setup — public, but needs the code from the log.
 func (h *QueryHandler) handleSetup(w http.ResponseWriter, r *http.Request) {
-	if !h.authAvailable() {
+	if !h.authAvailable() || h.authService.Setup == nil {
 		jsonError(w, "auth service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
-	var req setupRequest
+	var req auth.SetupRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 
-	sm := auth.NewSetupManager(h.authService.UserSvc, h.authService.UserStore)
-	required, err := sm.IsSetupRequired(r.Context())
-	if err != nil {
-		h.serverError(w, "setup check failed", err)
+	done, err := h.authService.Setup.PerformSetup(r.Context(), &req)
+	switch {
+	case errors.Is(err, auth.ErrSetupDone):
+		jsonError(w, auth.ErrSetupDone.Error(), http.StatusConflict)
 		return
-	}
-	if !required {
-		jsonError(w, "setup already completed", http.StatusConflict)
+	case errors.Is(err, auth.ErrSetupCode):
+		h.log.Warn("setup refused: the code is missing or wrong", zap.String("ip", httpx.RequestIP(r)))
+		jsonError(w, auth.ErrSetupCode.Error()+"; it is in the log of this server, from its last start", http.StatusForbidden)
 		return
-	}
-
-	setupResp, err := sm.PerformSetup(r.Context(), &auth.SetupRequest{
-		Email:        req.Email,
-		Password:     req.Password,
-		DisplayName:  req.DisplayName,
-		InstanceName: req.InstanceName,
-		AppName:      req.AppName,
-	})
-	if err != nil {
+	case err != nil:
 		h.accountError(w, "setup failed", err)
 		return
 	}
+	h.audit(r, func(ctx context.Context, log *auth.AuditLogger) error {
+		return log.LogAction(ctx, auth.ActionUserCreate, "user", map[string]any{"actor": "setup",
+			"user_id": done.User.ID.String(), "email": done.User.Email, "app_id": done.App.AppID, "ip": httpx.RequestIP(r)})
+	})
 
 	// Sign the user in. If that fails, setup is still done and the API key below
 	// is shown only once, so answer without a token: the user can log in.
-	accessToken, _, err := h.startSession(w, r, setupResp.User)
+	accessToken, _, err := h.startSession(w, r, done.User)
 	if err != nil {
 		h.log.Warn("no session after setup", zap.Error(err))
 	}
 
-	type setupWithToken struct {
-		User        userResponse           `json:"user"`
-		App         map[string]interface{} `json:"app"`
-		APIKey      string                 `json:"api_key"`
-		AccessToken string                 `json:"access_token,omitempty"`
-		Message     string                 `json:"message"`
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(setupWithToken{
-		User:        toUserResponse(setupResp.User),
-		App:         setupResp.App,
-		APIKey:      setupResp.APIKey,
+	writeJSON(w, setupResponse{
+		User:        toUserResponse(done.User),
+		App:         setupApp{ID: done.App.ID.String(), AppID: done.App.AppID, Name: done.App.Name},
+		APIKey:      done.APIKey,
 		AccessToken: accessToken,
-		Message:     setupResp.Message,
 	})
 }
 
@@ -149,7 +144,11 @@ func (h *QueryHandler) handleInviteCreate(w http.ResponseWriter, r *http.Request
 	}
 
 	var req inviteCreateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		badBody(w, err)
+		return
+	}
+	if req.Email == "" {
 		jsonError(w, "email and role required", http.StatusBadRequest)
 		return
 	}
@@ -247,7 +246,7 @@ func (h *QueryHandler) handleInviteAccept(w http.ResponseWriter, r *http.Request
 
 	var req inviteAcceptRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 	if req.DisplayName == "" || req.Password == "" {
@@ -284,7 +283,7 @@ func (h *QueryHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	var req loginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 	if req.Email == "" || req.Password == "" {
@@ -360,6 +359,55 @@ func (h *QueryHandler) serverError(w http.ResponseWriter, what string, err error
 		return
 	}
 	jsonError(w, "internal error", http.StatusInternalServerError)
+}
+
+// dbError answers a request that failed in Postgres, or that InTxAs has refused.
+func (h *QueryHandler) dbError(w http.ResponseWriter, what string, err error) {
+	var pgErr *pgconn.PgError
+	var scanErr pgx.ScanArgError
+	switch {
+	case errors.Is(err, auth.ErrNotPermitted):
+		h.log.Warn(what, zap.Error(err))
+		jsonError(w, "forbidden", http.StatusForbidden)
+	case errors.Is(err, auth.ErrInvalidValue):
+		h.log.Info(what, zap.Error(err))
+		jsonError(w, "invalid value in the request", http.StatusBadRequest)
+	// Postgres has answered. Unless it is about a connection (class 08), resources
+	// (53) or an operator (57), trying again does not help
+	case errors.As(err, &scanErr), errors.As(err, &pgErr) && !slices.Contains([]string{"08", "53", "57"}, pgErr.Code[:min(2, len(pgErr.Code))]):
+		h.log.Error(what, zap.Error(err))
+		jsonError(w, "internal error", http.StatusInternalServerError)
+	default:
+		h.serverError(w, what, err)
+	}
+}
+
+// notFound reports whether err means that there is no row with the ID in the path,
+// which can also be because it is not a valid ID.
+func notFound(err error) bool {
+	return errors.Is(err, pgx.ErrNoRows) || errors.Is(err, auth.ErrInvalidValue)
+}
+
+// changeAs runs a statement for the user who sent the request, if they still have
+// the permission, and returns how many rows it has changed. It answers the request
+// itself if it reports false.
+func (h *QueryHandler) changeAs(w http.ResponseWriter, r *http.Request, db *auth.LimitedPool, permission, what, sql string, args ...any) (int64, bool) {
+	actorID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		jsonError(w, "unauthorized", http.StatusUnauthorized)
+		return 0, false
+	}
+	var changed int64
+	err := db.InTxAs(r.Context(), actorID, permission, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, sql, args...)
+		changed = tag.RowsAffected()
+		return err
+	})
+	if err != nil {
+		h.dbError(w, what, err)
+		return 0, false
+	}
+	return changed, true
 }
 
 // sessionFailed answers a request for which startSession returned err.

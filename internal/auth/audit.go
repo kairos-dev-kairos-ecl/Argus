@@ -19,6 +19,7 @@ const (
 	ActionUserDelete       = "user_delete"
 	ActionPasswordReset    = "password_reset"
 	ActionPasswordChange   = "password_change"
+	ActionMFAReset         = "mfa_reset"
 	ActionRuleCreate       = "rule_create"
 	ActionRuleUpdate       = "rule_update"
 	ActionRuleDelete       = "rule_delete"

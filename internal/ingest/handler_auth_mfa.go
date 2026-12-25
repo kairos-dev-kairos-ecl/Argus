@@ -65,7 +65,7 @@ func (h *QueryHandler) mfaRequest(w http.ResponseWriter, r *http.Request, req an
 		return uuid.Nil, false
 	}
 	if err := json.NewDecoder(r.Body).Decode(req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return uuid.Nil, false
 	}
 	return userID, true
@@ -166,7 +166,7 @@ func (h *QueryHandler) handleMFAChallenge(w http.ResponseWriter, r *http.Request
 
 	var req mfaChallengeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 	if req.MFAToken == "" {

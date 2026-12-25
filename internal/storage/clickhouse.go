@@ -1,10 +1,13 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +17,8 @@ import (
 	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
 	"github.com/argusxdr/argus/internal/metrics"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // SignalsInsertColumns lists every column from SignalsTableDDL in schema.go, in DDL order.
@@ -119,11 +124,13 @@ type ClickHouse struct {
 
 // NewClickHouse creates a ClickHouse client and applies the schema.
 // It uses the native protocol (not HTTP) for better performance.
-// The connection will have AsyncInsert enabled for batch writes.
 //
 // dsn is either a URL, "clickhouse://user:password@host:9000/database?secure=true",
 // or a bare "host:port".
-func NewClickHouse(ctx context.Context, dsn string) (*ClickHouse, error) {
+func NewClickHouse(ctx context.Context, dsn string, log *zap.Logger) (*ClickHouse, error) {
+	if log == nil {
+		log = zap.NewNop()
+	}
 	opts, err := parseClickHouseDSN(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ClickHouse DSN: %w", err)
@@ -140,7 +147,7 @@ func NewClickHouse(ctx context.Context, dsn string) (*ClickHouse, error) {
 	}
 
 	// Apply the schema (idempotent)
-	if err := applySchema(ctx, conn); err != nil {
+	if err := applySchema(ctx, conn, log); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("failed to apply schema: %w", err)
 	}
@@ -184,26 +191,101 @@ func parseClickHouseDSN(dsn string) (*clickhouse.Options, error) {
 			}
 		}
 	}
+	if opts.DialTimeout == 0 {
+		// The handshake ends after it, not with the context. It is also how long a query
+		// waits for a free connection, so less would refuse queries behind slow ones
+		opts.DialTimeout = 5 * time.Second
+	}
 	return opts, nil
 }
 
-// applySchema executes the SignalsTableDDL against the ClickHouse connection.
-// It is safe to call multiple times (CREATE TABLE IF NOT EXISTS).
-func applySchema(ctx context.Context, conn driver.Conn) error {
+// applySchema executes the SignalsTableDDL against the ClickHouse connection, and
+// gives the settings to a table from before they were in it. Without the right to do
+// that Argus works too, but large inserts can take more memory than ClickHouse has.
+// It is safe to call multiple times.
+func applySchema(ctx context.Context, conn driver.Conn, log *zap.Logger) error {
 	if err := conn.Exec(ctx, SignalsTableDDL); err != nil {
 		return fmt.Errorf("failed to execute DDL: %w", err)
+	}
+	if err := conn.Exec(ctx, "ALTER TABLE signals MODIFY SETTING "+signalsMemorySettings); err != nil {
+		log.Warn("could not set the memory settings of the signals table, for which the ClickHouse user needs the right "+
+			"ALTER SETTINGS on it. ClickHouse may need about 1 GB of memory for a large insert", zap.Error(err))
 	}
 	return nil
 }
 
-// BatchWriter provides a buffered interface for writing signals to ClickHouse.
-// It batches signals and flushes them via AsyncInsert for efficiency.
-// Signals are flushed when either batchSize is reached or flushInterval elapsed.
+const (
+	// MaxSignalSize is the limit for the SignalSize of one signal, and of one insert.
+	MaxSignalSize = 8 << 20
+	elementSize   = 16 // about what ClickHouse needs for an element besides its content
+
+	maxNewInserts = 10 // for new signals, in one flush
+	maxRetries    = 30 // inserts for signals refused before, in one flush
+	maxRefusals   = 5  // of a signal by itself, before it is given up
+
+	minBackoff = time.Second
+	maxBackoff = 30 * time.Second
+
+	// Limits of what the writer holds, new or refused
+	minHeldSignals = 20_000 // or 40 batches, if that is more
+	maxHeldBytes   = 256 << 20
+
+	closeTimeout = 5 * time.Second // Docker kills after 10
+)
+
+var errClosed = errors.New("batch writer is closed")
+
+// errRow marks a signal that cannot be made into a row.
+var errRow = errors.New("signal does not fit the table")
+
+// item is a signal that waits to be stored.
+type item struct {
+	sig      *v1.ArgusSignal
+	bytes    int
+	refusals int       // how often it was refused by itself while ClickHouse stored others
+	next     time.Time // not tried by itself again before
+}
+
+// SignalSize returns the size of a signal in bytes, with something added for each
+// element of its lists and maps: many empty ones take far more memory than bytes here.
+func SignalSize(sig *v1.ArgusSignal) int {
+	return proto.Size(sig) + elementSize*elements(sig.ProtoReflect())
+}
+
+func elements(m protoreflect.Message) (n int) {
+	m.Range(func(field protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case field.IsMap():
+			n += v.Map().Len()
+			if field.MapValue().Message() != nil {
+				v.Map().Range(func(_ protoreflect.MapKey, e protoreflect.Value) bool {
+					n += elements(e.Message())
+					return true
+				})
+			}
+		case field.IsList():
+			n += v.List().Len()
+			if field.Message() != nil {
+				for i := range v.List().Len() {
+					n += elements(v.List().Get(i).Message())
+				}
+			}
+		case field.Message() != nil:
+			n += elements(v.Message())
+		}
+		return true
+	})
+	return n
+}
+
+// BatchWriter buffers signals and stores them in batches, with inserts whose result it
+// waits for. It flushes when batchSize signals are there or flushInterval has passed.
+//
+// An insert that ClickHouse refuses says little: a signal in it can be at fault, or the
+// server is short of memory for a moment. So the signals of such an insert are set aside
+// and tried again in smaller parts, while new ones go on. See flush.
 type BatchWriter struct {
-	ch            *ClickHouse
 	conn          driver.Conn
-	mu            sync.Mutex
-	buffer        []*v1.ArgusSignal
 	batchSize     int
 	flushInterval time.Duration
 	flushCh       chan struct{}
@@ -211,13 +293,32 @@ type BatchWriter struct {
 	cancel        context.CancelFunc
 	metrics       *metrics.Storage
 	log           *zap.Logger
-	closed        bool
+
+	mu     sync.Mutex // never held during an insert
+	buffer []*item    // new signals
+	held   int        // signals in buffer, refused and alone
+	bytes  int        // of these
+	closed bool
+
+	flushing   sync.Mutex // held during a flush, for what follows
+	refused    []*item    // together with others
+	alone      []*item    // by themselves
+	size       int        // of the next insert of these
+	backoff    time.Duration
+	retryAfter time.Time // for refused
+	pauseUntil time.Time // for everything
 }
 
 // NewBatchWriter creates a new batch writer with the given batch size and flush interval.
-// The batch size should be between 500-1000 for optimal AsyncInsert performance.
+// The batch size should be between 500-1000 for good insert performance.
 // The flush interval (default 2s) determines max time to wait for a partial batch.
 func NewBatchWriter(ctx context.Context, ch *ClickHouse, batchSize int, flushInterval time.Duration, m *metrics.Storage, log *zap.Logger) (*BatchWriter, error) {
+	bw := newBatchWriter(ctx, ch, batchSize, flushInterval, m, log)
+	go bw.flushLoop()
+	return bw, nil
+}
+
+func newBatchWriter(ctx context.Context, ch *ClickHouse, batchSize int, flushInterval time.Duration, m *metrics.Storage, log *zap.Logger) *BatchWriter {
 	if batchSize <= 0 {
 		batchSize = 500
 	}
@@ -227,55 +328,77 @@ func NewBatchWriter(ctx context.Context, ch *ClickHouse, batchSize int, flushInt
 	if log == nil {
 		log = zap.NewNop()
 	}
-
-	batchCtx, cancel := context.WithCancel(ctx)
-
-	bw := &BatchWriter{
-		ch:            ch,
+	ctx, cancel := context.WithCancel(ctx)
+	return &BatchWriter{
 		conn:          ch.conn,
-		buffer:        make([]*v1.ArgusSignal, 0, batchSize),
 		batchSize:     batchSize,
 		flushInterval: flushInterval,
 		flushCh:       make(chan struct{}, 1),
-		ctx:           batchCtx,
+		ctx:           ctx,
 		cancel:        cancel,
 		metrics:       m,
 		log:           log,
 	}
-
-	// Start the flush goroutine
-	go bw.flushLoop()
-
-	return bw, nil
 }
 
-// Write adds a signal to the buffer. Triggers flush if buffer >= batchSize.
-// Non-blocking. Returns immediately. Never blocks the caller.
+// Write adds a signal to the buffer. While the buffer is full it waits, until ctx ends
+// or the writer is closed: the ingest queue then fills, and senders learn of it.
 func (bw *BatchWriter) Write(ctx context.Context, sig *v1.ArgusSignal) error {
 	if sig == nil {
 		return fmt.Errorf("signal cannot be nil")
 	}
-
-	bw.mu.Lock()
-	defer bw.mu.Unlock()
-
-	if bw.closed {
-		return fmt.Errorf("batch writer is closed")
-	}
-
-	bw.buffer = append(bw.buffer, sig)
-
-	// Trigger flush if buffer is full
-	if len(bw.buffer) >= bw.batchSize {
-		// Non-blocking send to trigger flush
+	it := &item{sig: sig, bytes: SignalSize(sig)}
+	for {
+		added, err := bw.add(it)
+		if added || err != nil {
+			return err
+		}
+		bw.wake() // a few signals can fill the space that is left
 		select {
-		case bw.flushCh <- struct{}{}:
-		default:
-			// Channel already has signal, no need to send again
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
 
-	return nil
+func (bw *BatchWriter) add(it *item) (bool, error) {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	if bw.closed {
+		return false, errClosed
+	}
+	if bw.full() {
+		return false, nil
+	}
+	bw.buffer = append(bw.buffer, it)
+	bw.held++
+	bw.bytes += it.bytes
+	if len(bw.buffer) >= bw.batchSize {
+		bw.wake()
+	}
+	return true, nil
+}
+
+// full tells whether Write has to wait. MUST be called with mu locked.
+func (bw *BatchWriter) full() bool {
+	return bw.held >= max(minHeldSignals, 40*bw.batchSize) || bw.bytes >= maxHeldBytes
+}
+
+// release makes room: items were stored or given up.
+func (bw *BatchWriter) release(items []*item) {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	bw.held -= len(items)
+	bw.bytes -= bytesOf(items)
+}
+
+// wake makes flushLoop flush without waiting for the interval.
+func (bw *BatchWriter) wake() {
+	select {
+	case bw.flushCh <- struct{}{}:
+	default:
+	}
 }
 
 // flushLoop runs in a separate goroutine and flushes the buffer periodically.
@@ -288,140 +411,298 @@ func (bw *BatchWriter) flushLoop() {
 		case <-bw.ctx.Done():
 			return
 		case <-ticker.C:
-			bw.mu.Lock()
-			if len(bw.buffer) > 0 {
-				if err := bw.flushLocked(); err != nil {
-					bw.log.Error("flush failed", zap.Error(err))
-				}
-			}
-			bw.mu.Unlock()
 		case <-bw.flushCh:
-			bw.mu.Lock()
-			if len(bw.buffer) > 0 {
-				if err := bw.flushLocked(); err != nil {
-					bw.log.Error("flush failed", zap.Error(err))
-				}
-			}
-			bw.mu.Unlock()
 		}
+		bw.flushing.Lock()
+		_, _ = bw.flush(bw.ctx, false) // it logs errors
+		bw.flushing.Unlock()
 	}
 }
 
-// flushLocked serializes buffered signals and inserts into ClickHouse.
-// MUST be called with mu locked.
-// On ClickHouse error: logs at ERROR, increments storage_insert_errors_total metric,
-// retries once after 100ms. If retry fails, signals are lost (log at ERROR with count).
-// This is acceptable: signals are not critical path (vs. the ingest queue never losing).
-func (bw *BatchWriter) flushLocked() error {
-	if len(bw.buffer) == 0 {
-		return nil
+// flush stores waiting signals, with a limited number of inserts. MUST be called with
+// flushing locked. It returns how many it stored, and the last error.
+//
+// New signals come first, each in one insert, so that those refused do not block them.
+// The refused ones follow: half as many after a refusal, down to one signal, and twice
+// as many after a success. After one was refused by itself, the next are taken from
+// anywhere, or many bad signals would hold up all behind them. A signal is given up
+// only after it was refused by itself in maxRefusals flushes that stored others, and
+// waits longer after each. An error that is not a refusal ends the flush.
+//
+// After an error or a refusal the next attempt has to wait, longer each time that
+// nothing could be stored; new signals wait only then. The last flushes do not wait.
+//
+// If the writer is full of refused signals, no other can come and show that ClickHouse
+// does store some. Then trace tries that.
+func (bw *BatchWriter) flush(ctx context.Context, last bool) (stored int, err error) {
+	if !last && time.Now().Before(bw.pauseUntil) {
+		return 0, nil
 	}
-
-	startTime := time.Now()
-	batchSize := len(bw.buffer)
-
-	batch, err := bw.conn.PrepareBatch(bw.ctx, "INSERT INTO signals "+SignalsInsertColumns)
-	if err != nil {
-		if bw.metrics != nil && bw.metrics.InsertErrors != nil {
-			bw.metrics.InsertErrors.Inc()
+	var tried []*item // refused by themselves in this flush
+	var refusal, failure error
+	inserts := 0
+	insert := func(items []*item) error {
+		inserts++
+		err := bw.insert(ctx, items)
+		switch {
+		case err == nil:
+			stored += len(items)
+			bw.release(items)
+		case isRefusal(err):
+			refusal = err
+		default:
+			failure = err
 		}
-		bw.log.Error("failed to prepare batch", zap.Error(err), zap.Int("buffer_size", batchSize))
 		return err
 	}
 
-	// Append all signals to the batch
-	for _, sig := range bw.buffer {
-		if err := signalToClickHouseRow(batch, sig); err != nil {
-			bw.log.Error("failed to append signal to batch", zap.Error(err), zap.String("signal_id", sig.SignalId))
-			batch.Abort()
-			if bw.metrics != nil && bw.metrics.InsertErrors != nil {
-				bw.metrics.InsertErrors.Inc()
+	if len(bw.refused)+len(bw.alone) == 0 {
+		bw.size = bw.batchSize
+	}
+	newRefused := false
+	for inserts < maxNewInserts {
+		bw.mu.Lock()
+		items := chunk(bw.buffer, bw.batchSize)
+		bw.mu.Unlock()
+		if len(items) == 0 {
+			break
+		}
+		err := insert(items)
+		if failure != nil {
+			break
+		}
+		if err != nil {
+			newRefused = true
+			items = slices.Clone(items)
+		}
+		bw.mu.Lock()
+		clear(bw.buffer[:len(items)])
+		bw.buffer = bw.buffer[len(items):]
+		bw.mu.Unlock()
+		if err == nil {
+			continue
+		}
+		bw.size = min(bw.size, max(1, len(items)/2))
+		if len(items) == 1 {
+			tried = append(tried, items...)
+		} else {
+			bw.refused = append(bw.refused, items...)
+		}
+	}
+	if inserts == maxNewInserts {
+		bw.wake() // there may be more
+	}
+
+	retry := failure == nil && (last || !time.Now().Before(bw.retryAfter))
+	at := rand.IntN(len(bw.refused) + 1)
+	for n := 0; retry && failure == nil && n < maxRetries; n++ {
+		from := &bw.refused
+		if len(*from) == 0 {
+			from = &bw.alone
+			if at = due(bw.alone, last); at < 0 {
+				break
 			}
-			return err
+		} else if at >= len(*from) {
+			at = 0
+		}
+		items := slices.Clone(chunk((*from)[at:], bw.size))
+		err := insert(items)
+		switch {
+		case failure != nil:
+		case err == nil:
+			*from = slices.Delete(*from, at, at+len(items))
+			bw.size = min(2*bw.size, bw.batchSize)
+		case len(items) == 1:
+			*from = slices.Delete(*from, at, at+1)
+			tried = append(tried, items[0])
+			at = rand.IntN(len(bw.refused) + 1)
+		default:
+			bw.size = len(items) / 2
 		}
 	}
 
-	// Send the batch
+	works := stored > 0
+	if !works && !last && failure == nil && len(tried) > 0 {
+		bw.mu.Lock()
+		full := bw.full()
+		bw.mu.Unlock()
+		works = full && bw.insert(ctx, []*item{{sig: trace(tried[0].sig)}}) == nil
+	}
+	if works && !last {
+		tried = slices.DeleteFunc(tried, func(it *item) bool {
+			it.refusals++
+			if it.refusals < maxRefusals {
+				it.next = time.Now().Add(minBackoff << it.refusals)
+				return false
+			}
+			bw.lost([]*item{it}, "signal refused by ClickHouse, given up", refusal)
+			bw.release([]*item{it})
+			return true
+		})
+	}
+	bw.alone = append(bw.alone, tried...)
+
+	switch {
+	case refusal == nil && failure == nil:
+		if retry {
+			bw.backoff = 0
+		}
+	case retry || failure != nil || !works:
+		bw.backoff = min(max(2*bw.backoff, minBackoff), maxBackoff)
+		if works {
+			bw.backoff = minBackoff
+		}
+		bw.retryAfter = time.Now().Add(bw.backoff)
+		if failure != nil || newRefused && !works {
+			bw.pauseUntil = bw.retryAfter
+		}
+	}
+	err = cmp.Or(failure, refusal)
+	if err != nil && bw.ctx.Err() == nil {
+		bw.log.Error("could not store all signals", zap.Error(err), zap.Int("inserts", inserts), zap.Int("stored", stored),
+			zap.Int("refused_waiting", len(bw.refused)+len(bw.alone)), zap.Duration("backoff", bw.backoff))
+	}
+	return stored, err
+}
+
+// due returns the index of the signal refused most often of those that may be tried
+// again, so that some are given up soon and make room. It returns -1 if there is none.
+func due(alone []*item, all bool) int {
+	at, now := -1, time.Now()
+	for i, it := range alone {
+		if (all || !now.Before(it.next)) && (at < 0 || it.refusals > alone[at].refusals) {
+			at = i
+		}
+	}
+	return at
+}
+
+const traceCategory = "argus.signal_refused"
+
+// trace returns a signal that says only that sig was there. If ClickHouse stores it, the
+// content of sig is at fault. It has the key of sig, so that the table keeps one of them.
+func trace(sig *v1.ArgusSignal) *v1.ArgusSignal {
+	t := &v1.ArgusSignal{
+		Category:   traceCategory,
+		Layer:      sig.Layer,
+		Timestamp:  sig.Timestamp,
+		IngestedAt: sig.IngestedAt,
+		Source:     &v1.Source{AppId: sig.GetSource().GetAppId()},
+	}
+	if len(sig.SignalId) <= 100 && len(sig.TraceId) <= 100 {
+		t.SignalId, t.TraceId = sig.SignalId, sig.TraceId
+	}
+	return t
+}
+
+// chunk returns the first items, at most n and MaxSignalSize, but at least one.
+func chunk(items []*item, n int) []*item {
+	size := 0
+	for i, it := range items {
+		size += it.bytes
+		if i > 0 && (i == n || size > MaxSignalSize) {
+			return items[:i]
+		}
+	}
+	return items
+}
+
+func bytesOf(items []*item) (n int) {
+	for _, it := range items {
+		n += it.bytes
+	}
+	return n
+}
+
+// insert stores signals with one insert, and waits for the answer of ClickHouse.
+func (bw *BatchWriter) insert(ctx context.Context, items []*item) (err error) {
+	startTime := time.Now()
+	defer func() {
+		if bw.metrics == nil {
+			return
+		}
+		if err != nil {
+			bw.metrics.InsertErrors.Inc()
+			bw.metrics.BatchFlushes.WithLabelValues("error").Inc()
+			return
+		}
+		bw.metrics.BatchFlushes.WithLabelValues("ok").Inc()
+		bw.metrics.BatchSize.Observe(float64(len(items)))
+		bw.metrics.FlushDuration.Observe(time.Since(startTime).Seconds())
+	}()
+
+	batch, err := bw.conn.PrepareBatch(ctx, "INSERT INTO signals "+SignalsInsertColumns)
+	if err != nil {
+		return fmt.Errorf("prepare batch: %w", err)
+	}
+	for _, it := range items {
+		if err := signalToClickHouseRow(batch, it.sig); err != nil {
+			_ = batch.Abort()
+			return fmt.Errorf("%w: %w", errRow, err)
+		}
+	}
 	if err := batch.Send(); err != nil {
-		bw.log.Error("batch send failed", zap.Error(err), zap.Int("buffer_size", batchSize))
-		batch.Abort()
-
-		// Retry once after 100ms
-		bw.log.Info("retrying batch send", zap.Int("buffer_size", batchSize))
-		time.Sleep(100 * time.Millisecond)
-
-		batch2, err2 := bw.conn.PrepareBatch(bw.ctx, "INSERT INTO signals "+SignalsInsertColumns)
-		if err2 != nil {
-			bw.log.Error("failed to prepare retry batch", zap.Error(err2), zap.Int("buffer_size", batchSize))
-			if bw.metrics != nil && bw.metrics.InsertErrors != nil {
-				bw.metrics.InsertErrors.Inc()
-			}
-			return err2
-		}
-
-		for _, sig := range bw.buffer {
-			if err2 := signalToClickHouseRow(batch2, sig); err2 != nil {
-				bw.log.Error("failed to append signal to retry batch", zap.Error(err2), zap.String("signal_id", sig.SignalId))
-				batch2.Abort()
-				if bw.metrics != nil && bw.metrics.InsertErrors != nil {
-					bw.metrics.InsertErrors.Inc()
-				}
-				return err2
-			}
-		}
-
-		if err2 := batch2.Send(); err2 != nil {
-			bw.log.Error("batch retry send failed, signals lost", zap.Error(err2), zap.Int("buffer_size", batchSize))
-			batch2.Abort()
-			if bw.metrics != nil && bw.metrics.InsertErrors != nil {
-				bw.metrics.InsertErrors.Inc()
-			}
-			return err2
-		}
+		_ = batch.Abort()
+		return fmt.Errorf("send batch: %w", err)
 	}
-
-	// Record metrics
-	duration := time.Since(startTime).Seconds()
-	if bw.metrics != nil {
-		if bw.metrics.BatchFlushes != nil {
-			bw.metrics.BatchFlushes.WithLabelValues("ok").Inc()
-		}
-		if bw.metrics.BatchSize != nil {
-			bw.metrics.BatchSize.Observe(float64(batchSize))
-		}
-		if bw.metrics.FlushDuration != nil {
-			bw.metrics.FlushDuration.Observe(duration)
-		}
-	}
-
-	bw.log.Debug("batch flushed", zap.Int("size", batchSize), zap.Float64("duration_seconds", duration))
-
-	// Clear buffer
-	bw.buffer = bw.buffer[:0]
-
 	return nil
 }
 
-// Close triggers a final flush and closes the batch writer.
+// isRefusal tells whether ClickHouse, or the client, did not take an insert. Timeouts
+// and lost connections are none, also if the server reports them.
+func isRefusal(err error) bool {
+	var exception *clickhouse.Exception
+	if errors.As(err, &exception) {
+		return !slices.Contains([]int32{codeTimeoutExceeded, codeSocketTimeout, codeNetworkError}, exception.Code)
+	}
+	return errors.Is(err, errRow)
+}
+
+// lost records that signals will not be stored. The log says nothing of their content.
+func (bw *BatchWriter) lost(items []*item, message string, err error) {
+	var code int32
+	var exception *clickhouse.Exception
+	if errors.As(err, &exception) {
+		code = exception.Code
+	}
+	bw.log.Error(message, zap.Int("signals", len(items)), zap.Int("bytes", bytesOf(items)),
+		zap.String("app_id", items[0].sig.GetSource().GetAppId()), zap.Int32("clickhouse_code", code))
+	if bw.metrics != nil {
+		bw.metrics.SignalsLost.Add(float64(len(items)))
+	}
+}
+
+// Close stores what is waiting and closes the batch writer. It returns an error if
+// some of that could not be stored; these signals are lost.
 func (bw *BatchWriter) Close() error {
 	bw.mu.Lock()
-	defer bw.mu.Unlock()
-
 	if bw.closed {
+		bw.mu.Unlock()
 		return nil
 	}
+	bw.closed = true
+	bw.mu.Unlock()
 
-	// Flush remaining signals
-	if len(bw.buffer) > 0 {
-		if err := bw.flushLocked(); err != nil {
-			bw.log.Error("final flush failed", zap.Error(err))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(bw.ctx), closeTimeout)
+	defer cancel()
+	bw.cancel() // ends a flush that runs; what it did not finish is still there
+	bw.flushing.Lock()
+	defer bw.flushing.Unlock()
+
+	var err error
+	for len(bw.buffer)+len(bw.refused)+len(bw.alone) > 0 {
+		var stored int
+		if stored, err = bw.flush(ctx, true); stored == 0 {
+			break
 		}
 	}
-
-	bw.closed = true
-	bw.cancel()
-
-	return nil
+	left := slices.Concat(bw.buffer, bw.refused, bw.alone)
+	bw.buffer, bw.refused, bw.alone = nil, nil, nil
+	if len(left) == 0 {
+		return nil
+	}
+	bw.lost(left, "signals lost, the batch writer is closed", err)
+	return fmt.Errorf("%d signals lost: %w", len(left), err)
 }
 
 // boolToUInt8Ptr converts a *bool to a *uint8 for Nullable(UInt8) columns.
@@ -1333,8 +1614,10 @@ func DrainWorker(ctx context.Context, queue Dequeuer, writer *BatchWriter, log *
 
 		// Write signal to batch writer
 		if err := writer.Write(ctx, sig); err != nil {
-			log.Error("failed to write signal to batch writer", zap.Error(err), zap.String("signal_id", sig.SignalId))
-			continue
+			writer.lost([]*item{{sig: sig, bytes: SignalSize(sig)}}, "signal lost, the batch writer did not take it", err)
+			if errors.Is(err, errClosed) {
+				return
+			}
 		}
 	}
 }

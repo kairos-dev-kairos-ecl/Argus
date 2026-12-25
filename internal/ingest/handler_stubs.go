@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/argusxdr/argus/internal/detection/engine"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -24,8 +25,7 @@ func (h *QueryHandler) handleListRules(w http.ResponseWriter, r *http.Request) {
 	rows, err := h.pool.Query(r.Context(),
 		`SELECT id, name, description, tier, enabled, config, created_at, updated_at FROM detection_rules ORDER BY created_at DESC`)
 	if err != nil {
-		h.log.Error("list rules query failed", zap.Error(err))
-		jsonError(w, "query failed", http.StatusInternalServerError)
+		h.dbError(w, "failed to list rules", err)
 		return
 	}
 	defer rows.Close()
@@ -51,6 +51,10 @@ func (h *QueryHandler) handleListRules(w http.ResponseWriter, r *http.Request) {
 		rv.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
 		rules = append(rules, rv)
 	}
+	if err := rows.Err(); err != nil {
+		h.dbError(w, "failed to list rules", err)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"rules": rules})
 }
@@ -63,7 +67,7 @@ func (h *QueryHandler) handleCreateRule(w http.ResponseWriter, r *http.Request) 
 	}
 	var rule engine.Rule
 	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
-		jsonError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		badRule(w, err)
 		return
 	}
 	if rule.ID == "" {
@@ -74,13 +78,10 @@ func (h *QueryHandler) handleCreateRule(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	configJSON, _ := json.Marshal(rule)
-	_, err := h.pool.Exec(r.Context(),
+	if _, ok := h.changeAs(w, r, h.pool, auth.PermRulesCreate, "failed to create rule",
 		`INSERT INTO detection_rules (id, name, description, tier, enabled, config, created_at, updated_at)
 		 VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())`,
-		rule.ID, rule.Name, rule.Description, rule.Tier, rule.Enabled, configJSON)
-	if err != nil {
-		h.log.Error("create rule DB insert failed", zap.Error(err))
-		jsonError(w, "create failed: "+err.Error(), http.StatusInternalServerError)
+		rule.ID, rule.Name, rule.Description, rule.Tier, rule.Enabled, configJSON); !ok {
 		return
 	}
 	// Sync in-memory store for live detection (post-DB success only)
@@ -102,9 +103,12 @@ func (h *QueryHandler) handleGetRule(w http.ResponseWriter, r *http.Request) {
 	var configJSON []byte
 	err := h.pool.QueryRow(r.Context(),
 		`SELECT config FROM detection_rules WHERE id = $1`, ruleID).Scan(&configJSON)
+	if notFound(err) {
+		jsonError(w, "rule not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "rule not found"})
+		h.dbError(w, "failed to read rule", err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -120,7 +124,7 @@ func (h *QueryHandler) handleUpdateRule(w http.ResponseWriter, r *http.Request) 
 	ruleID := chi.URLParam(r, "id")
 	var rule engine.Rule
 	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
-		jsonError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		badRule(w, err)
 		return
 	}
 	rule.ID = ruleID
@@ -129,15 +133,13 @@ func (h *QueryHandler) handleUpdateRule(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	configJSON, _ := json.Marshal(rule)
-	tag, err := h.pool.Exec(r.Context(),
+	changed, ok := h.changeAs(w, r, h.pool, auth.PermRulesUpdate, "failed to update rule",
 		`UPDATE detection_rules SET name=$1, description=$2, tier=$3, enabled=$4, config=$5, updated_at=NOW() WHERE id=$6`,
 		rule.Name, rule.Description, rule.Tier, rule.Enabled, configJSON, ruleID)
-	if err != nil {
-		h.log.Error("update rule DB failed", zap.Error(err))
-		jsonError(w, "update failed: "+err.Error(), http.StatusInternalServerError)
+	if !ok {
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if changed == 0 {
 		w.WriteHeader(http.StatusNotFound)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "rule not found"})
 		return
@@ -159,11 +161,8 @@ func (h *QueryHandler) handleDeleteRule(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ruleID := chi.URLParam(r, "id")
-	_, err := h.pool.Exec(r.Context(),
-		`DELETE FROM detection_rules WHERE id=$1`, ruleID)
-	if err != nil {
-		h.log.Error("delete rule DB failed", zap.Error(err))
-		jsonError(w, "delete failed: "+err.Error(), http.StatusInternalServerError)
+	if _, ok := h.changeAs(w, r, h.pool, auth.PermRulesDelete, "failed to delete rule",
+		`DELETE FROM detection_rules WHERE id=$1`, ruleID); !ok {
 		return
 	}
 	if h.store != nil {
@@ -178,7 +177,7 @@ func (h *QueryHandler) handleValidateRule(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	var rule engine.Rule
 	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
-		jsonError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		badRule(w, err)
 		return
 	}
 	if err := rule.Validate(); err != nil {

@@ -83,7 +83,7 @@ func (h *QueryHandler) handleChangePassword(w http.ResponseWriter, r *http.Reque
 	}
 	var req changePasswordRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 
@@ -108,7 +108,7 @@ type updateUserRequest struct {
 func (h *QueryHandler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	var req updateUserRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 	if req.Role == "" && req.Status == "" {

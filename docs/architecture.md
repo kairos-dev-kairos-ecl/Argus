@@ -169,7 +169,13 @@ Buffers signals into ClickHouse batches:
 - Batch size: 500 signals (configurable)
 - Flush interval: 2 seconds (configurable)
 - Uses `clickhouse-go/v2` native protocol (`AsyncInsert` disabled; client-side batching is preferred for predictable latency)
-- On flush failure: retries with exponential backoff, logs error, emits `argus_storage_batch_flush_total{status="error"}`
+- An insert holds at most one batch and 8 MB. Sizes here count 16 bytes more for each element of a list or map. A single signal may not be larger than this either: see "API keys" in [configuration.md](configuration.md#api-keys). Each insert is counted in `argus_storage_batch_flush_total` with its `status`
+- If ClickHouse refuses an insert, its signals are set aside and tried again in smaller parts, down to single signals, while new signals go on. If there are thousands of bad signals, it can take minutes until the last good one among them is stored
+- A signal is given up only after ClickHouse has refused it by itself in 5 flushes that stored others, over at least 30 seconds. It is logged without its content and counted in `argus_storage_signals_lost_total`, as are signals left when the server stops
+- If ClickHouse cannot be reached, or refuses everything, the signals stay in memory. The next try comes after 1 second, then later each time that nothing could be stored, up to 30 seconds. A flush makes at most 41 inserts
+- The writer holds at most 20,000 signals (or 40 batches, if that is more) and 256 MB, new and refused ones together. When it is full, signals stay in the queue, and senders of all apps get 429 once that is full too
+- If the writer is full and ClickHouse still refuses everything in it, no other signal can show whether the signals or the server are at fault. The writer then stores a trace of one refused signal: its app, layer, time and, if short, IDs, with the category `argus.signal_refused`. If ClickHouse takes the trace, the refused signals count as refused while others were stored, and are given up after 5 times. This goes on without a restart but is slow: a writer with 20,000 such signals needs more than 10 minutes until it has room, and about an hour or more to give up all. If ClickHouse refuses the trace too, nothing is given up
+- When the server stops, the writer has 5 seconds to store what it holds. What is left then is lost, logged and counted
 
 ---
 
@@ -178,6 +184,11 @@ Buffers signals into ClickHouse batches:
 ### ClickHouse — Signal Time-Series
 
 Primary signal store. Table: `signals` using `ReplacingMergeTree`.
+
+Two settings of the table keep the memory low that ClickHouse needs for its many columns. The server sets them each time it starts, for which its ClickHouse user needs the right `ALTER SETTINGS` on the table. Without it the server logs a warning and goes on, and large inserts may need far more memory:
+
+- `min_bytes_for_wide_part` = 64 MiB: smaller parts keep all columns in one file. By default an insert of 10 MiB makes a part with files and buffers for each column, which took about 1 GB. Queries of a few columns read small parts a little less efficiently
+- `max_compress_block_size` = 64 KiB: smaller buffers for each column when a merge makes a larger part. Long texts compress a little less well
 
 Key design decisions:
 - **Partition key:** `toYYYYMM(timestamp)` — monthly partitions balance query performance against partition overhead
@@ -338,11 +349,14 @@ Three views controlled by `model.CurrentView ViewState`:
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `argus_signals_received_total` | Counter | `receiver` | Signals accepted at the receiver |
-| `argus_signals_dropped_total` | Counter | `reason` | Signals rejected (schema, queue full) |
+| `argus_signals_dropped_total` | Counter | `reason` | Signals rejected (`queue_full`, `timestamp` outside the allowed window, or `too_large`) |
+| `argus_signal_numbers_dropped_total` | Counter | — | NaN and infinite numbers removed from accepted signals |
 | `argus_ingest_queue_depth` | Gauge | — | Current buffered signal count |
-| `argus_storage_batch_flush_total` | Counter | `status` | ClickHouse batch flushes |
+| `argus_storage_batch_flush_total` | Counter | `status` | Inserts into ClickHouse |
+| `argus_storage_signals_lost_total` | Counter | — | Accepted signals that could not be stored |
 | `argus_storage_batch_flush_duration_seconds` | Histogram | — | Flush latency |
 | `argus_baseline_profiles_computed_total` | Counter | — | Async baseline computations |
+| `argus_stream_log_lines_dropped_total` | Counter | — | Log lines about live streams that were left out (more than 10 of a kind in a minute) |
 | `argus_http_requests_total` | Counter | `method`, `path`, `status` | API request counts |
 
 ---

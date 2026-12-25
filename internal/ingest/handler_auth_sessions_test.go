@@ -64,7 +64,7 @@ func (f *FakeSessionStore) manager() *auth.SessionManager {
 // anySession accepts every session, for tests of what comes after the check.
 type anySession struct{}
 
-func (anySession) Check(context.Context, string, string) error { return nil }
+func (anySession) Check(context.Context, string, string, string) error { return nil }
 
 func TestSessionHandlers_ListSessions(t *testing.T) {
 	// Set up test data

@@ -26,7 +26,7 @@ import (
 // server does not have one yet.
 func openSignals(t *testing.T) *storage.ClickHouse {
 	t.Helper()
-	ch, err := storage.NewClickHouse(context.Background(), testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"))
+	ch, err := storage.NewClickHouse(context.Background(), testdb.Env(t, "ARGUS_TEST_CLICKHOUSE_DSN"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ch.Close() })
 	return ch

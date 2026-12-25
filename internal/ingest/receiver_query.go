@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -19,6 +20,7 @@ import (
 	"github.com/argusxdr/argus/internal/httpx"
 	"github.com/argusxdr/argus/internal/metrics"
 	"github.com/argusxdr/argus/internal/resilience"
+	"github.com/argusxdr/argus/internal/server"
 	"github.com/argusxdr/argus/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,11 +35,14 @@ import (
 //
 // Scope Requirements:
 //   - POST /v1/signals requires scope "signals:write"
-//   - POST /v1/signals/stream requires scope "signals:write"
-//   - GET /v1/schema/signals requires scope "signals:read"
+//   - GET /v1/signals and /v1/schema/signals require scope "signals:read", or a
+//     user's access token
+//
+// A key is for one app. Signals that name another are refused with 403, and signals
+// that name none get the app of the key. A key that may read sees its app only.
 //
 // Rate Limiting:
-//   - POST /v1/signals and /v1/signals/stream are rate-limited per api_key_prefix
+//   - POST /v1/signals is rate-limited per API key
 //   - Token bucket: burst=100 requests, rate=10,000 requests/second
 //   - Excess requests receive HTTP 429 with Retry-After: 1 header
 //
@@ -61,7 +66,7 @@ type QueryHandler struct {
 	store        *engine.RuleStore  // may be nil if detection engine not wired
 	alertRouter  *AlertRouter       // may be nil — alert pipeline disabled
 	authService  *AuthService       // may be nil — auth disabled
-	pool         *pgxpool.Pool      // may be nil — PostgreSQL not configured
+	pool         *auth.LimitedPool  // may be nil — PostgreSQL not configured
 	rl           resilience.Limiter // never nil
 	cookies      httpx.CookiePolicy
 }
@@ -100,7 +105,7 @@ func (h *QueryHandler) SetAuthService(svc *AuthService) {
 }
 
 // SetPool wires the PostgreSQL pool for rules and apps CRUD handlers.
-func (h *QueryHandler) SetPool(p *pgxpool.Pool) { h.pool = p }
+func (h *QueryHandler) SetPool(p *pgxpool.Pool) { h.pool = auth.Limited(p) }
 
 // SetRateLimiter replaces the limiter that counts in this process only. Like
 // SetCookies, call it before RegisterRoutes.
@@ -124,147 +129,101 @@ func (h *QueryHandler) authAvailable() bool {
 	return h.authService != nil
 }
 
-// RegisterRoutes mounts query API routes onto the chi mux.
-func (h *QueryHandler) RegisterRoutes(mux *chi.Mux) {
-	// Tier 1: Core signal query routes (public)
-	mux.Get("/v1/signals", h.handleGetSignals)
-	mux.Get("/v1/schema/signals", h.HandleGetSignalSchema)
-
-	// Public: setup status check and invite flow (no JWT required)
-	mux.Get("/api/v1/setup/status", h.handleSetupStatus)
-	mux.Get("/api/v1/invite/{token}", h.handleInviteGet)
-	mux.With(h.limitClient("invite", 5)).Post("/api/v1/invite/{token}/accept", h.handleInviteAccept)
-
-	// Protected API routes
-	mux.Route("/api/v1", func(r chi.Router) {
-		// Layer status and traces (require authentication)
-		r.Get("/layers/status", h.handleGetLayerStatus)
-		r.Get("/traces/{traceId}", h.handleGetTrace)
-
-		// Fixed queries for the topology view, and SQL written by users.
-		// Rate limited (60/60s per user, counted separately)
-		overview := r.With(auth.RequirePermission(auth.PermSignalsRead))
-		query := r.With(auth.RequirePermission(auth.PermQueryExecute))
-		perUser := func(prefix string) func(*http.Request) string {
-			return func(r *http.Request) string {
-				if uid, ok := auth.UserIDFromContext(r.Context()); ok {
-					return prefix + uid.String()
-				}
-				return ""
-			}
+// RegisterRoutes adds the routes of the query API, each with who may call it.
+func (h *QueryHandler) RegisterRoutes(rt *server.Router) {
+	type middleware = func(http.Handler) http.Handler
+	// What is named first runs first, and all of it after the access check
+	handle := func(method, pattern string, access server.Access, handler http.HandlerFunc, before ...middleware) {
+		var next http.Handler = handler
+		for _, m := range slices.Backward(before) {
+			next = m(next)
 		}
-		overview = overview.With(resilience.Limit(h.rl, perUser("rl:overview:"), 60, 60*time.Second))
-		query = query.With(resilience.Limit(h.rl, perUser("rl:query:"), 60, 60*time.Second))
-		overview.Get("/overview", h.handleGetOverview)
-		query.Post("/query", h.handlePostQuery)
+		if hasSmallBody(pattern) {
+			next = limitBody(next)
+		}
+		rt.Handle(method, pattern, access, next)
+	}
+	// limitUser is limitClient for users
+	limitUser := func(name string, limit int) middleware {
+		return resilience.Limit(h.rl, func(r *http.Request) string {
+			if uid, ok := auth.UserIDFromContext(r.Context()); ok {
+				return "rl:" + name + ":" + uid.String()
+			}
+			return ""
+		}, limit, time.Minute)
+	}
+	public, user, permission := server.Public(), server.User(), server.Permission
 
-		// Rules
-		r.Route("/rules", func(r chi.Router) {
-			r.With(auth.RequirePermission(auth.PermRulesRead)).Get("/", h.handleListRules)
-			r.With(auth.RequirePermission(auth.PermRulesCreate)).Post("/", h.handleCreateRule)
-			r.With(auth.RequirePermission(auth.PermRulesRead)).Get("/{id}", h.handleGetRule)
-			r.With(auth.RequirePermission(auth.PermRulesUpdate)).Put("/{id}", h.handleUpdateRule)
-			r.With(auth.RequirePermission(auth.PermRulesDelete)).Delete("/{id}", h.handleDeleteRule)
-			r.With(auth.RequirePermission(auth.PermRulesRead)).Post("/validate", h.handleValidateRule)
-			r.With(auth.RequirePermission(auth.PermRulesRead)).Post("/test", h.handleTestRule)
-		})
+	// Signals
+	signalsRead := server.PermissionOrAPIKey(auth.PermSignalsRead, "signals:read")
+	handle("GET", "/v1/signals", signalsRead, h.handleGetSignals)
+	handle("GET", "/v1/schema/signals", signalsRead, h.HandleGetSignalSchema)
+	handle("GET", "/api/v1/layers/status", permission(auth.PermSignalsRead), h.handleGetLayerStatus)
+	handle("GET", "/api/v1/traces/{traceId}", permission(auth.PermSignalsRead), h.handleGetTrace)
 
-		// Alerts
-		r.Route("/alerts", func(r chi.Router) {
-			r.With(auth.RequirePermission(auth.PermAlertsRead)).Get("/", h.handleListAlerts)
-			r.With(auth.RequirePermission(auth.PermAlertsRead)).Get("/{id}", h.handleGetAlert)
-			r.With(auth.RequirePermission(auth.PermAlertsAcknowledge)).Post("/{id}/acknowledge", h.handleAcknowledgeAlert)
-		})
+	// Fixed queries for the topology view, and SQL written by users
+	handle("GET", "/api/v1/overview", permission(auth.PermSignalsRead), h.handleGetOverview, limitUser("overview", 60))
+	handle("POST", "/api/v1/query", permission(auth.PermQueryExecute), h.handlePostQuery, limitUser("query", 60))
 
-		// Incidents
-		r.Route("/incidents", func(r chi.Router) {
-			r.With(auth.RequirePermission(auth.PermAlertsRead)).Get("/", h.handleListIncidents)
-			r.With(auth.RequirePermission(auth.PermAlertsRead)).Get("/{id}", h.handleGetIncident)
-			r.With(auth.RequirePermission(auth.PermAlertsAcknowledge)).Post("/{id}/acknowledge", h.handleAcknowledgeIncident)
-			r.With(auth.RequirePermission(auth.PermAlertsAcknowledge)).Post("/{id}/resolve", h.handleResolveIncident)
-		})
+	// First run and invites
+	handle("GET", "/api/v1/setup/status", public, h.handleSetupStatus)
+	handle("GET", "/api/v1/invite/{token}", public, h.handleInviteGet)
+	handle("POST", "/api/v1/invite/{token}/accept", public, h.handleInviteAccept, h.limitClient("invite", 5))
 
-		// Auth (public and protected endpoints)
-		r.Route("/auth", func(r chi.Router) {
-			// Mount CSRF middleware for all mutating auth routes
-			// Excluded paths: /refresh (uses HttpOnly cookie, not CSRF-protected)
-			r.Use(auth.CSRFMiddleware([]string{"/api/v1/auth/refresh"}, h.cookies))
+	// Rules
+	handle("GET", "/api/v1/rules", permission(auth.PermRulesRead), h.handleListRules)
+	handle("POST", "/api/v1/rules", permission(auth.PermRulesCreate), h.handleCreateRule)
+	handle("GET", "/api/v1/rules/{id}", permission(auth.PermRulesRead), h.handleGetRule)
+	handle("PUT", "/api/v1/rules/{id}", permission(auth.PermRulesUpdate), h.handleUpdateRule)
+	handle("DELETE", "/api/v1/rules/{id}", permission(auth.PermRulesDelete), h.handleDeleteRule)
+	handle("POST", "/api/v1/rules/validate", permission(auth.PermRulesRead), h.handleValidateRule)
+	handle("POST", "/api/v1/rules/test", permission(auth.PermRulesRead), h.handleTestRule)
 
-			r.With(h.limitClient("login", 5)).Post("/login", h.handleLogin)
+	// Alerts and incidents
+	handle("GET", "/api/v1/alerts", permission(auth.PermAlertsRead), h.handleListAlerts)
+	handle("GET", "/api/v1/alerts/{id}", permission(auth.PermAlertsRead), h.handleGetAlert)
+	handle("POST", "/api/v1/alerts/{id}/acknowledge", permission(auth.PermAlertsAcknowledge), h.handleAcknowledgeAlert)
+	handle("GET", "/api/v1/incidents", permission(auth.PermAlertsRead), h.handleListIncidents)
+	handle("GET", "/api/v1/incidents/{id}", permission(auth.PermAlertsRead), h.handleGetIncident)
+	handle("POST", "/api/v1/incidents/{id}/acknowledge", permission(auth.PermAlertsAcknowledge), h.handleAcknowledgeIncident)
+	handle("POST", "/api/v1/incidents/{id}/resolve", permission(auth.PermAlertsAcknowledge), h.handleResolveIncident)
 
-			// NOT protected by CSRF middleware. Limited by address, not by cookie: a
-			// client can send another cookie each time
-			r.With(h.limitClient("refresh", 30)).Post("/refresh", h.handleRefreshToken)
+	// Logins. All but refresh repeat the CSRF cookie in a header
+	csrf := auth.CSRFMiddleware(h.cookies)
+	handle("GET", "/api/v1/auth/csrf-token", public, h.handleCSRFToken, csrf)
+	handle("POST", "/api/v1/auth/login", public, h.handleLogin, csrf, h.limitClient("login", 5))
+	handle("POST", "/api/v1/auth/mfa/challenge", public, h.handleMFAChallenge, csrf, h.limitClient("challenge", 5))
+	handle("POST", "/api/v1/auth/setup", public, h.handleSetup, csrf, h.limitClient("setup", 5))
+	// Limited by address, not by cookie: a client can send another cookie each time
+	handle("POST", "/api/v1/auth/refresh", public, h.handleRefreshToken, h.limitClient("refresh", 30))
+	// The refresh cookie is enough, as the access token may have expired
+	handle("POST", "/api/v1/auth/logout", public, h.handleLogout, csrf, h.limitClient("logout", 60))
 
-			// Logout (public: the refresh cookie is enough)
-			r.With(h.limitClient("logout", 60)).Post("/logout", h.handleLogout)
-			r.With(h.limitClient("setup", 5)).Post("/setup", h.handleSetup)
+	// One's own account
+	handle("POST", "/api/v1/auth/password", user, h.handleChangePassword, csrf)
+	handle("POST", "/api/v1/auth/mfa/enroll", user, h.handleMFAEnroll, csrf)
+	handle("POST", "/api/v1/auth/mfa/verify", user, h.handleMFAVerify, csrf)
+	handle("POST", "/api/v1/auth/mfa/disable", user, h.handleMFADisable, csrf)
+	handle("GET", "/api/v1/auth/sessions", user, h.handleListSessions, csrf)
+	handle("DELETE", "/api/v1/auth/sessions", user, h.handleRevokeOtherSessions, csrf)
+	handle("DELETE", "/api/v1/auth/sessions/{id}", user, h.handleRevokeSession, csrf)
 
-			// CSRF Token endpoint (GET, safe method)
-			r.Get("/csrf-token", h.handleCSRFToken)
+	// API keys. The handlers look at whose key it is
+	handle("GET", "/api/v1/api-keys", user, h.handleListAPIKeys)
+	handle("POST", "/api/v1/api-keys", permission(auth.PermAPIKeysCreate), h.handleCreateAPIKey)
+	handle("DELETE", "/api/v1/api-keys/{id}", user, h.handleRevokeAPIKey)
 
-			// MFA endpoints (require JWT for enroll/verify/disable; challenge is public)
-			r.Route("/mfa", func(r chi.Router) {
-				// Enroll (protected by JWT and CSRF)
-				r.Post("/enroll", h.handleMFAEnroll)
-				// Verify (protected by JWT and CSRF)
-				r.Post("/verify", h.handleMFAVerify)
-				// Disable (protected by JWT and CSRF)
-				r.Post("/disable", h.handleMFADisable)
-				// Challenge (public — uses mfa_token instead of access token)
-				r.With(h.limitClient("challenge", 5)).Post("/challenge", h.handleMFAChallenge)
-			})
-
-			// Change the own password (protected by JWT and CSRF)
-			r.Post("/password", h.handleChangePassword)
-
-			// Session Management (require JWT)
-			r.Route("/sessions", func(r chi.Router) {
-				// List active sessions
-				r.Get("/", h.handleListSessions)
-				// Revoke all other sessions
-				r.Delete("/", h.handleRevokeOtherSessions)
-				// Revoke single session
-				r.Delete("/{id}", h.handleRevokeSession)
-			})
-		})
-
-		// API Keys (machine identities)
-		r.Route("/api-keys", func(r chi.Router) {
-			// Create: admin or analyst
-			r.With(auth.RequireRole(auth.RoleAdmin, auth.RoleAnalyst)).
-				Post("/", h.handleCreateAPIKey)
-			// List: any authenticated user (sees own)
-			r.Get("/", h.handleListAPIKeys)
-			// Delete: own key OR admin — enforced inside handler
-			r.Delete("/{id}", h.handleRevokeAPIKey)
-		})
-
-		// Users (admin only)
-		r.Route("/users", func(r chi.Router) {
-			r.Use(auth.RequireRole(auth.RoleAdmin))
-			r.Get("/", h.handleListUsers)
-			r.Post("/", h.handleCreateUser)
-			r.Post("/invite", h.handleInviteCreate)
-			r.Patch("/{id}", h.handleUpdateUser)
-			r.Delete("/{id}", h.handleDeleteUser)
-		})
-
-		// Apps (admin only)
-		r.Route("/apps", func(r chi.Router) {
-			r.Use(auth.RequireRole(auth.RoleAdmin))
-			r.Get("/", h.handleListApps)
-			r.Post("/", h.handleCreateApp)
-			r.Get("/{id}/key", h.handleGetAppKey)
-			r.Post("/{id}/key/rotate", h.handleRotateAppKey)
-		})
-
-		// Audit (admin only)
-		r.Route("/audit", func(r chi.Router) {
-			r.Use(auth.RequireRole(auth.RoleAdmin))
-			r.Get("/", h.handleListAuditLog)
-		})
-	})
+	// Administration
+	handle("GET", "/api/v1/users", permission(auth.PermUsersRead), h.handleListUsers)
+	handle("POST", "/api/v1/users", permission(auth.PermUsersCreate), h.handleCreateUser)
+	handle("POST", "/api/v1/users/invite", permission(auth.PermUsersCreate), h.handleInviteCreate)
+	handle("PATCH", "/api/v1/users/{id}", permission(auth.PermUsersUpdate), h.handleUpdateUser)
+	handle("DELETE", "/api/v1/users/{id}", permission(auth.PermUsersDelete), h.handleDeleteUser)
+	handle("GET", "/api/v1/apps", permission(auth.PermAppsManage), h.handleListApps)
+	handle("POST", "/api/v1/apps", permission(auth.PermAppsManage), h.handleCreateApp)
+	handle("GET", "/api/v1/apps/{id}/key", permission(auth.PermAppsManage), h.handleGetAppKey)
+	handle("POST", "/api/v1/apps/{id}/key/rotate", permission(auth.PermAppsManage), h.handleRotateAppKey)
+	handle("GET", "/api/v1/audit", permission(auth.PermAuditRead), h.handleListAuditLog)
 }
 
 // QueryResponse is the JSON response for GET /v1/signals.
@@ -279,11 +238,43 @@ type ErrorResponse struct {
 	Error string `json:"error"`
 }
 
+// signalCursor is the place of a signal in the order of GET /v1/signals. Signals can
+// share a time, and even an ID. The table keeps one signal for each app, layer and
+// time, so that these together tell all of them apart.
+type signalCursor struct {
+	Time  *int64 `json:"time"` // in nanoseconds since 1970, as in the table
+	ID    string `json:"id"`
+	App   string `json:"app"`
+	Layer int32  `json:"layer"`
+}
+
+func cursorAfter(sig *v1.ArgusSignal) string {
+	nanos := unixNano(sig.GetTimestamp().AsTime())
+	data, _ := json.Marshal(signalCursor{&nanos, sig.GetSignalId(), sig.GetSource().GetAppId(), int32(sig.GetLayer())})
+	return base64.StdEncoding.EncodeToString(data)
+}
+
+func parseSignalCursor(s string) (*signalCursor, error) {
+	data, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	var c signalCursor
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, err
+	}
+	if c.Time == nil {
+		return nil, errors.New("cursor without a time")
+	}
+	return &c, nil
+}
+
 // handleGetSignals handles GET /v1/signals with cursor pagination.
 //
 // Query parameters:
 //
-//	app_id      string    REQUIRED  Filter by app_id
+//	app_id      string    optional  Filter by app_id. Ignored with an API key, which
+//	                                sees the signals of its own app and no others
 //	layer       int       optional  Layer enum (1-10)
 //	category    string    optional  Exact category match
 //	severity    int       optional  Minimum severity (1-5)
@@ -292,9 +283,8 @@ type ErrorResponse struct {
 //	cursor      string    optional  Pagination cursor (base64-encoded)
 //	limit       int       optional  Page size (default 100, max 1000)
 //
-// Cursor format: base64({last_timestamp_ns}:{last_signal_id})
-// The cursor is opaque to the client — it encodes the last result's timestamp and signal_id
-// for efficient keyset pagination.
+// The cursor is opaque to the client: it says after which signal the next page
+// starts. See signalCursor.
 func (h *QueryHandler) handleGetSignals(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	startTime := time.Now()
@@ -308,8 +298,15 @@ func (h *QueryHandler) handleGetSignals(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Parse query parameters
-	// app_id is optional; omitting it returns signals across all apps (admin use)
+	// app_id is optional; without it users get the signals of all apps
 	appID := r.URL.Query().Get("app_id")
+	if key, ok := auth.APIKeyFromContext(ctx); ok {
+		// A key is for one app, whatever the request asks for
+		if appID = key.AppID; appID == "" {
+			jsonError(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
 
 	// Layer: optional, 0 means no filter
 	var layer int32 = 0
@@ -384,38 +381,17 @@ func (h *QueryHandler) handleGetSignals(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Cursor: optional
-	var cursorTs *time.Time
-	var cursorID string
+	var after *signalCursor
 	if cursorStr := r.URL.Query().Get("cursor"); cursorStr != "" {
-		decoded, err := base64.StdEncoding.DecodeString(cursorStr)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(ErrorResponse{Error: "invalid cursor"})
+		var err error
+		if after, err = parseSignalCursor(cursorStr); err != nil {
+			jsonError(w, "invalid cursor", http.StatusBadRequest)
 			return
 		}
-
-		parts := strings.Split(string(decoded), ":")
-		if len(parts) != 2 {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(ErrorResponse{Error: "invalid cursor format"})
-			return
-		}
-
-		ts, err := time.Parse(time.RFC3339Nano, parts[0])
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(w).Encode(ErrorResponse{Error: "invalid cursor timestamp"})
-			return
-		}
-		cursorTs = &ts
-		cursorID = parts[1]
 	}
 
 	// Build ClickHouse query with named parameters to prevent SQL injection
-	query, queryArgs := buildSignalQuery(appID, layer, category, severity, startTs, endTs, cursorTs, cursorID, limit+1)
+	query, queryArgs := buildSignalQuery(appID, layer, category, severity, startTs, endTs, after, limit+1)
 	h.log.Debug("executing query", zap.String("query", query))
 
 	// Execute query
@@ -424,14 +400,16 @@ func (h *QueryHandler) handleGetSignals(w http.ResponseWriter, r *http.Request) 
 		h.log.Error("query failed", zap.Error(err))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("query failed: %v", err)})
+		json.NewEncoder(w).Encode(ErrorResponse{Error: "query failed"})
 		return
 	}
 	defer rows.Close()
 
 	// Unmarshal rows into ArgusSignal structs
 	signals := []*v1.ArgusSignal{}
+	found := int64(0)
 	for rows.Next() {
+		found++
 		sig, err := scanSignalRow(rows)
 		if err != nil {
 			h.log.Error("failed to scan signal row", zap.Error(err))
@@ -444,32 +422,22 @@ func (h *QueryHandler) handleGetSignals(w http.ResponseWriter, r *http.Request) 
 		h.log.Error("row iteration failed", zap.Error(err))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(ErrorResponse{Error: fmt.Sprintf("query failed: %v", err)})
+		json.NewEncoder(w).Encode(ErrorResponse{Error: "query failed"})
 		return
 	}
 
-	// Determine if there's a next page
+	// One more than the limit was asked for, to see if there is a next page
 	var nextCursor string
-	if int64(len(signals)) > limit {
-		// Trim to limit and encode next cursor
-		signals = signals[:limit]
-		lastSignal := signals[len(signals)-1]
-		if lastSignal.Timestamp != nil {
-			cursorData := lastSignal.Timestamp.AsTime().Format(time.RFC3339Nano) + ":" + lastSignal.SignalId
-			nextCursor = base64.StdEncoding.EncodeToString([]byte(cursorData))
-		}
+	if found > limit && len(signals) > 0 {
+		signals = signals[:min(int64(len(signals)), limit)]
+		nextCursor = cursorAfter(signals[len(signals)-1])
 	}
 
-	// Response
-	response := QueryResponse{
+	h.writeJSON(w, http.StatusOK, QueryResponse{
 		Signals:    signals,
 		NextCursor: nextCursor,
 		TotalHint:  int64(len(signals)),
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(response)
+	})
 
 	duration := time.Since(startTime).Seconds()
 	h.log.Debug("query completed", zap.Float64("duration_seconds", duration), zap.Int("signals", len(signals)))
@@ -816,8 +784,7 @@ LIMIT 1000`
 		durationMs = maxTs.Sub(minTs).Milliseconds()
 	}
 
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(TraceResponse{
+	h.writeJSON(w, http.StatusOK, TraceResponse{
 		TraceID:    traceID,
 		Spans:      spans,
 		Detections: []Detection{},
@@ -843,8 +810,8 @@ func scanSignalRow(rows driver.Rows) (*v1.ArgusSignal, error) {
 		ingestedAt time.Time
 
 		// Source/App info
-		appID, appVersion, sdkVersion string
-		environment, hostID           sql.NullString
+		appID, appVersion               string
+		sdkVersion, environment, hostID sql.NullString
 
 		// Provider
 		providerName, providerModel sql.NullString
@@ -908,6 +875,10 @@ func scanSignalRow(rows driver.Rows) (*v1.ArgusSignal, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Signals stored earlier can have numbers that JSON cannot hold
+	for _, number := range []*sql.NullFloat64{&durationMs, &enrichBaselineDeviation} {
+		number.Valid = number.Valid && isFinite(number.Float64)
+	}
 
 	// Build ArgusSignal from scanned values.
 	// Note: Some schema columns don't map to proto fields yet (layer contexts, detailed enrichment).
@@ -916,7 +887,7 @@ func scanSignalRow(rows driver.Rows) (*v1.ArgusSignal, error) {
 	src := &v1.Source{
 		AppId:       appID,
 		AppVersion:  appVersion,
-		SdkVersion:  sdkVersion,
+		SdkVersion:  sdkVersion.String,
 		Environment: environment.String,
 		InstanceId:  hostID.String,
 	}
@@ -1025,7 +996,7 @@ func scanSignalRow(rows driver.Rows) (*v1.ArgusSignal, error) {
 // to prevent SQL injection for all user-supplied string values.
 // Uses FINAL modifier for ReplacingMergeTree deduplication.
 // Returns the query string and the slice of clickhouse.Named args to pass to Query().
-func buildSignalQuery(appID string, layer int32, category string, severity int32, startTs, endTs, cursorTs *time.Time, cursorID string, limit int64) (string, []interface{}) {
+func buildSignalQuery(appID string, layer int32, category string, severity int32, startTs, endTs *time.Time, after *signalCursor, limit int64) (string, []interface{}) {
 	// Base query with FINAL for dedup.
 	query := `
 SELECT
@@ -1072,27 +1043,44 @@ WHERE 1=1`
 		query += ` AND severity >= ` + strconv.FormatInt(int64(severity), 10)
 	}
 
-	// Timestamps: use parseDateTime64BestEffort (note capital T — the original code
-	// had a case typo: parseDatetime64BestEffort). Values are server-generated RFC3339
-	// strings, not user input, so string interpolation is safe here.
 	if startTs != nil {
-		query += ` AND timestamp >= parseDateTime64BestEffort('` + startTs.UTC().Format(time.RFC3339Nano) + `')`
+		query += ` AND timestamp >= ` + dateTime64(unixNano(*startTs))
 	}
 
 	if endTs != nil {
-		query += ` AND timestamp <= parseDateTime64BestEffort('` + endTs.UTC().Format(time.RFC3339Nano) + `')`
+		query += ` AND timestamp <= ` + dateTime64(unixNano(*endTs))
 	}
 
-	// Keyset pagination: (timestamp, signal_id) > (last_ts, last_id).
-	if cursorTs != nil && cursorID != "" {
-		query += ` AND (timestamp, signal_id) > (parseDateTime64BestEffort('` + cursorTs.UTC().Format(time.RFC3339Nano) + `'), {cursor_id:String})`
-		args = append(args, clickhouse.Named("cursor_id", cursorID))
+	// Keyset pagination, in the order below. The first condition follows from the
+	// second, but only it lets ClickHouse use the index
+	if after != nil {
+		at := dateTime64(*after.Time)
+		query += ` AND timestamp >= ` + at + ` AND (timestamp, signal_id, app_id, layer) > (` + at + `, {cursor_id:String}, {cursor_app:String}, ` + strconv.FormatInt(int64(after.Layer), 10) + `)`
+		args = append(args, clickhouse.Named("cursor_id", after.ID), clickhouse.Named("cursor_app", after.App))
 	}
 
 	// Order and limit — limit is an int64, safe to interpolate.
 	query += `
-ORDER BY timestamp ASC, signal_id ASC
+ORDER BY timestamp ASC, signal_id ASC, app_id ASC, layer ASC
 LIMIT ` + strconv.FormatInt(limit, 10)
 
 	return query, args
+}
+
+// dateTime64 returns a time as an expression of the type of the timestamp column. The
+// function takes every value that the column can hold, unlike those that parse text.
+func dateTime64(nanos int64) string {
+	return `fromUnixTimestamp64Nano(toInt64(` + strconv.FormatInt(nanos, 10) + `))`
+}
+
+// unixNano is t.UnixNano, but gives the nearest possible value for times before 1677
+// and after 2262, for which that is undefined.
+func unixNano(t time.Time) int64 {
+	if t.Before(time.Unix(0, math.MinInt64)) {
+		return math.MinInt64
+	}
+	if t.After(time.Unix(0, math.MaxInt64)) {
+		return math.MaxInt64
+	}
+	return t.UnixNano()
 }

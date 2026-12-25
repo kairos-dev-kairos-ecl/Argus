@@ -12,9 +12,12 @@ type Ingest struct {
 	// Total signals received by each receiver type (before queue)
 	SignalsReceived *prometheus.CounterVec
 
-	// argus_signals_dropped_total{reason="queue_full"|"auth_failed"|"invalid"} Counter
+	// argus_signals_dropped_total{reason="queue_full"|"timestamp"|"too_large"|"auth_failed"|"invalid"} Counter
 	// Signals dropped for any reason — INGEST-06 requirement
 	SignalsDropped *prometheus.CounterVec
+
+	// NumbersDropped counts NaN and infinite numbers removed from accepted signals
+	NumbersDropped prometheus.Counter
 
 	// argus_ingest_queue_depth Gauge
 	// Current number of signals in the ingest queue — INGEST-05 requirement
@@ -40,6 +43,17 @@ type Storage struct {
 
 	// argus_storage_insert_errors_total Counter
 	InsertErrors prometheus.Counter
+
+	// argus_storage_signals_lost_total Counter
+	// Accepted signals that could not be stored and will not be tried again
+	SignalsLost prometheus.Counter
+}
+
+// Stream holds metrics for the live stream of signals.
+type Stream struct {
+	// argus_stream_log_lines_dropped_total Counter
+	// Log lines about live streams that were left out, because there were too many
+	LogLinesDropped prometheus.Counter
 }
 
 // HTTP holds metrics for the query API.
@@ -53,10 +67,10 @@ type HTTP struct {
 
 // Metrics holds all metric groups for the system.
 type Metrics struct {
-	Ingest        *Ingest
-	Storage       *Storage
-	HTTP          *HTTP
-	RedisMonitor  *RedisMonitor
+	Ingest       *Ingest
+	Storage      *Storage
+	HTTP         *HTTP
+	RedisMonitor *RedisMonitor
 }
 
 // Options for metrics initialization.
@@ -111,6 +125,13 @@ func NewIngest(reg prometheus.Registerer) *Ingest {
 		[]string{"reason"},
 	)
 
+	numbersDropped := prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "argus_signal_numbers_dropped_total",
+			Help: "Numbers removed from accepted signals because they were NaN or infinite",
+		},
+	)
+
 	queueDepth := prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "argus_ingest_queue_depth",
@@ -130,12 +151,14 @@ func NewIngest(reg prometheus.Registerer) *Ingest {
 	// Register all metrics
 	reg.MustRegister(signalsReceived)
 	reg.MustRegister(signalsDropped)
+	reg.MustRegister(numbersDropped)
 	reg.MustRegister(queueDepth)
 	reg.MustRegister(requestDuration)
 
 	return &Ingest{
 		SignalsReceived: signalsReceived,
 		SignalsDropped:  signalsDropped,
+		NumbersDropped:  numbersDropped,
 		QueueDepth:      queueDepth,
 		RequestDuration: requestDuration,
 	}
@@ -174,18 +197,41 @@ func NewStorage(reg prometheus.Registerer) *Storage {
 		},
 	)
 
+	signalsLost := prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "argus_storage_signals_lost_total",
+			Help: "Total number of accepted signals that could not be stored",
+		},
+	)
+
 	// Register all metrics
 	reg.MustRegister(batchFlushes)
 	reg.MustRegister(batchSize)
 	reg.MustRegister(flushDuration)
 	reg.MustRegister(insertErrors)
+	reg.MustRegister(signalsLost)
 
 	return &Storage{
 		BatchFlushes:  batchFlushes,
 		BatchSize:     batchSize,
 		FlushDuration: flushDuration,
 		InsertErrors:  insertErrors,
+		SignalsLost:   signalsLost,
 	}
+}
+
+// NewStream registers and returns Stream metrics.
+func NewStream(reg prometheus.Registerer) *Stream {
+	logLinesDropped := prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "argus_stream_log_lines_dropped_total",
+			Help: "Total log lines about live streams that were left out because there were too many",
+		},
+	)
+
+	reg.MustRegister(logLinesDropped)
+
+	return &Stream{LogLinesDropped: logLinesDropped}
 }
 
 // NewHTTP registers and returns HTTP metrics.

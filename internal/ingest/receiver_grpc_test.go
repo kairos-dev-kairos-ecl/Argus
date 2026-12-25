@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/argusxdr/argus/gen/go/argus/v1"
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -53,8 +54,8 @@ func TestGRPCReceiver_StreamSignals_ValidSignals(t *testing.T) {
 			Category: "output.generation",
 			Severity: v1.Severity_INFO,
 			Source: &v1.Source{
-				AppId:      "app-1",
-				AppVersion: "1.0.0",
+				AppId:       "app-1",
+				AppVersion:  "1.0.0",
 				Environment: "prod",
 			},
 			Timestamp: timestamppb.Now(),
@@ -111,10 +112,10 @@ func TestGRPCReceiver_StreamSignals_InvalidSignals(t *testing.T) {
 			SpanId: "span-2",
 		},
 		{
-			SignalId: "signal-3",
-			TraceId:  "trace-3",
-			SpanId:   "span-3",
-			Layer:    v1.Layer_L5_OUTPUT_DECODING,
+			SignalId:  "signal-3",
+			TraceId:   "trace-3",
+			SpanId:    "span-3",
+			Layer:     v1.Layer_L5_OUTPUT_DECODING,
 			Timestamp: timestamppb.Now(),
 		},
 	}
@@ -200,10 +201,10 @@ func TestGRPCReceiver_StreamSignals_IngestedAtSet(t *testing.T) {
 
 	// Create signal without ingested_at
 	signal := &v1.ArgusSignal{
-		SignalId:  "signal-1",
-		TraceId:   "trace-1",
-		SpanId:    "span-1",
-		Timestamp: timestamppb.Now(),
+		SignalId:   "signal-1",
+		TraceId:    "trace-1",
+		SpanId:     "span-1",
+		Timestamp:  timestamppb.Now(),
 		IngestedAt: nil, // Not set
 	}
 
@@ -255,7 +256,7 @@ func (m *mockIngestStream) SetTrailer(metadata.MD) {
 
 func (m *mockIngestStream) Context() context.Context {
 	ctx := context.Background()
-	ctx = context.WithValue(ctx, appIDKey, "test-app")
+	ctx = context.WithValue(ctx, auth.APIKeyContextKey, &auth.APIKey{AppID: "app-1"})
 	return ctx
 }
 

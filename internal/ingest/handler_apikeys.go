@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -15,23 +16,28 @@ import (
 
 type createAPIKeyRequest struct {
 	Name      string     `json:"name"`
-	AppID     *string    `json:"app_id"`
+	AppID     string     `json:"app_id"`
 	Scopes    []string   `json:"scopes"`
 	ExpiresAt *time.Time `json:"expires_at"`
 }
 
 type createAPIKeyResponse struct {
-	ID        uuid.UUID `json:"id"`
-	Key       string    `json:"key"`    // full key value (shown only here)
-	Prefix    string    `json:"prefix"` // first 12 chars for display
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
+	ID     uuid.UUID `json:"id"`
+	Key    string    `json:"key"`    // full key value (shown only here)
+	Prefix string    `json:"prefix"` // first 12 chars for display
+	Name   string    `json:"name"`
+	AppID  string    `json:"app_id"`
+	Scopes []string  `json:"scopes"`
+
+	ExpiresAt *time.Time `json:"expires_at"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 type listAPIKeysResponse struct {
 	ID         uuid.UUID  `json:"id"`
 	Name       string     `json:"name"`
 	Prefix     string     `json:"prefix"` // first 12 chars
+	AppID      string     `json:"app_id"`
 	Scopes     []string   `json:"scopes"`
 	LastUsedAt *time.Time `json:"last_used_at"`
 	ExpiresAt  *time.Time `json:"expires_at"`
@@ -41,7 +47,8 @@ type listAPIKeysResponse struct {
 
 // ---- Handlers ----
 
-// handleCreateAPIKey creates a new API key for the authenticated user.
+// handleCreateAPIKey creates a new API key for the authenticated user. It needs an
+// app that exists and at least one of auth.ValidScopes.
 // POST /api/v1/api-keys
 func (h *QueryHandler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	if !h.authAvailable() || h.authService.APIKeyStore == nil {
@@ -58,7 +65,7 @@ func (h *QueryHandler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request
 
 	var req createAPIKeyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
+		badBody(w, err)
 		return
 	}
 
@@ -67,50 +74,47 @@ func (h *QueryHandler) handleCreateAPIKey(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Generate API key
-	fullKey, prefix, hash, err := auth.GenerateAPIKey()
+	if req.AppID == "" {
+		jsonError(w, "app_id required: the app that the key is for", http.StatusBadRequest)
+		return
+	}
+	scopes, err := auth.CheckScopes(req.Scopes)
 	if err != nil {
-		h.log.Error("failed to generate api key", zap.Error(err))
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(time.Now()) {
+		jsonError(w, "expires_at must be in the future", http.StatusBadRequest)
 		return
 	}
 
-	// Resolve app_id — default to "system" when caller doesn't specify one
-	appID := "system"
-	if req.AppID != nil && *req.AppID != "" {
-		appID = *req.AppID
-	}
-
-	// Ensure scopes is never nil (DB column is NOT NULL DEFAULT '{}')
-	scopes := req.Scopes
-	if scopes == nil {
-		scopes = []string{}
-	}
-
-	// Create API key record
-	apiKey := &auth.APIKey{
-		ID:        uuid.New(),
-		UserID:    userID,
-		AppID:     appID,
-		Name:      req.Name,
-		KeyPrefix: prefix,
-		KeyHash:   hash,
-		Scopes:    scopes,
-		ExpiresAt: req.ExpiresAt,
-		CreatedAt: time.Now(),
-	}
-
-	if err := h.authService.APIKeyStore.Create(r.Context(), apiKey); err != nil {
-		h.serverError(w, "failed to create api key", err)
+	apiKey, fullKey, err := auth.NewAPIKey(userID, req.AppID, req.Name, scopes)
+	if err != nil {
+		h.serverError(w, "failed to generate api key", err)
 		return
 	}
+	apiKey.ExpiresAt = req.ExpiresAt
+
+	err = h.authService.APIKeyStore.Create(r.Context(), apiKey)
+	if errors.Is(err, auth.ErrAppNotFound) {
+		jsonError(w, "there is no app with this app_id", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		h.dbError(w, "failed to create api key", err)
+		return
+	}
+	h.log.Info("api key created", zap.Stringer("key_id", apiKey.ID), zap.String("app_id", apiKey.AppID), zap.Stringer("by", userID))
 
 	// Return key value EXACTLY HERE, never elsewhere
 	resp := createAPIKeyResponse{
 		ID:        apiKey.ID,
 		Key:       fullKey, // full key shown only once
-		Prefix:    prefix,
+		Prefix:    apiKey.KeyPrefix,
 		Name:      apiKey.Name,
+		AppID:     apiKey.AppID,
+		Scopes:    apiKey.Scopes,
+		ExpiresAt: apiKey.ExpiresAt,
 		CreatedAt: apiKey.CreatedAt,
 	}
 
@@ -160,6 +164,7 @@ func (h *QueryHandler) handleListAPIKeys(w http.ResponseWriter, r *http.Request)
 				ID:         k.ID,
 				Name:       k.Name,
 				Prefix:     k.KeyPrefix,
+				AppID:      k.AppID,
 				Scopes:     k.Scopes,
 				LastUsedAt: k.LastUsedAt,
 				ExpiresAt:  k.ExpiresAt,
@@ -197,29 +202,17 @@ func (h *QueryHandler) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Get the key to check ownership
-	key, err := h.authService.APIKeyStore.GetByID(r.Context(), keyID)
-	if err != nil {
-		h.serverError(w, "failed to get api key", err)
-		return
-	}
-	if key == nil {
+	// The store looks at whose key it is, and at what the user may do now
+	err = h.authService.APIKeyStore.Revoke(r.Context(), userID, keyID)
+	if errors.Is(err, auth.ErrAPIKeyNotFound) {
 		jsonError(w, "api key not found", http.StatusNotFound)
 		return
 	}
-
-	// Check ownership: owner or admin can revoke
-	claims := auth.GetUserFromContext(r)
-	if key.UserID != userID && (claims == nil || claims.Role != auth.RoleAdmin) {
-		jsonError(w, "forbidden", http.StatusForbidden)
+	if err != nil {
+		h.dbError(w, "failed to revoke api key", err)
 		return
 	}
-
-	// Revoke
-	if err := h.authService.APIKeyStore.Revoke(r.Context(), keyID); err != nil {
-		h.serverError(w, "failed to revoke api key", err)
-		return
-	}
+	h.log.Info("api key revoked", zap.Stringer("key_id", keyID), zap.Stringer("by", userID))
 
 	w.WriteHeader(http.StatusNoContent)
 }

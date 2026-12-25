@@ -1,5 +1,17 @@
 package storage
 
+// SignalRetentionDays is how long after its timestamp the table keeps a signal: the TTL
+// in SignalsTableDDL.
+const SignalRetentionDays = 90
+
+// signalsMemorySettings keep the memory low that ClickHouse needs to write a part. Each
+// column of a wide part has buffers of its own, by default for blocks of up to 1 MiB: an
+// insert of 10 MiB took 1 GB, whatever was in it.
+//   - No insert of BatchWriter makes a wide part: see MaxSignalSize. The threshold is for
+//     uncompressed data, and as a row a signal can be larger than its SignalSize.
+//   - Merges do make wide parts, which queries read faster, so their blocks are smaller.
+const signalsMemorySettings = `min_bytes_for_wide_part = 67108864, max_compress_block_size = 65536`
+
 // SignalsTableDDL defines the ClickHouse signals table schema.
 // This table uses ReplacingMergeTree engine for deduplication support.
 // All Layer context columns are Nullable since only one layer context is populated per signal.
@@ -325,8 +337,7 @@ CREATE TABLE IF NOT EXISTS signals (
   ORDER BY (app_id, layer, timestamp)
   PARTITION BY toYYYYMM(timestamp)
   TTL CAST(timestamp, 'DateTime') + INTERVAL 90 DAY
-  SETTINGS index_granularity = 8192
-`
+  SETTINGS index_granularity = 8192, ` + signalsMemorySettings + "\n"
 
 // ArgusSignalFieldMapping documents the relationship between ArgusSignal proto fields
 // and ClickHouse signal table columns. This is used for validation and documentation.
@@ -338,11 +349,11 @@ type ArgusSignalFieldMapping struct {
 	ParentSpanID string // parent_span_id (optional)
 
 	// Source fields (required)
-	AppID      string // app_id
-	AppVersion string // app_version
-	HostID     string // host_id (from source metadata)
+	AppID       string // app_id
+	AppVersion  string // app_version
+	HostID      string // host_id (from source metadata)
 	Environment string // environment
-	SDKVersion string // sdk_version
+	SDKVersion  string // sdk_version
 
 	// Classification fields (required)
 	Layer    uint8  // layer (0-10)
@@ -350,9 +361,9 @@ type ArgusSignalFieldMapping struct {
 	Severity uint8  // severity (0-5)
 
 	// Temporal fields (required)
-	Timestamp   int64   // timestamp (unix nanos)
-	DurationMS  float32 // duration_ms (optional)
-	IngestedAt  int64   // ingested_at (unix millis)
+	Timestamp  int64   // timestamp (unix nanos)
+	DurationMS float32 // duration_ms (optional)
+	IngestedAt int64   // ingested_at (unix millis)
 
 	// Relationships (optional)
 	RelatedSignals []string

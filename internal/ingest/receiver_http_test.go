@@ -21,12 +21,9 @@ func TestHTTPReceiverPostSignalsSingle(t *testing.T) {
 	// Setup
 	queue := NewQueue(1000, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
 	metricsReg := prometheus.NewRegistry()
 	ingestMetrics := metrics.NewIngest(metricsReg)
-	receiver := NewHTTPReceiver(queue, testAuth, ingestMetrics, nil, log)
+	receiver := NewHTTPReceiver(queue, ingestMetrics, nil, log)
 
 	// Create a single signal
 	signal := &v1.ArgusSignal{
@@ -44,8 +41,7 @@ func TestHTTPReceiverPostSignalsSingle(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(signalJSON))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(signalJSON)), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
@@ -73,12 +69,9 @@ func TestHTTPReceiverPostSignalsArray(t *testing.T) {
 	// Setup
 	queue := NewQueue(1000, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
 	metricsReg := prometheus.NewRegistry()
 	ingestMetrics := metrics.NewIngest(metricsReg)
-	receiver := NewHTTPReceiver(queue, testAuth, ingestMetrics, nil, log)
+	receiver := NewHTTPReceiver(queue, ingestMetrics, nil, log)
 
 	// Create multiple signals
 	signals := []*v1.ArgusSignal{
@@ -122,8 +115,7 @@ func TestHTTPReceiverPostSignalsArray(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(arrayJSON))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(arrayJSON)), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
@@ -150,10 +142,7 @@ func TestHTTPReceiverMissingAuth(t *testing.T) {
 	// Setup
 	queue := NewQueue(1000, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
-	receiver := NewHTTPReceiver(queue, testAuth, nil, nil, log)
+	receiver := NewHTTPReceiver(queue, nil, nil, log)
 
 	// Create request WITHOUT auth header
 	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader([]byte(`{"signal_id":"test"}`)))
@@ -162,28 +151,21 @@ func TestHTTPReceiverMissingAuth(t *testing.T) {
 	// Create response recorder
 	rec := httptest.NewRecorder()
 
-	// Call handler directly (bypasses route registration)
-	// We need to wrap with middleware to test auth
-	handler := testAuth.HTTPMiddleware()(http.HandlerFunc(receiver.HandlePostSignals))
-	handler.ServeHTTP(rec, req)
+	receiver.HandlePostSignals(rec, req)
 
 	// Verify response is 401
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
-	assert.Contains(t, rec.Body.String(), "unauthenticated")
+	assert.Equal(t, 0, queue.Depth())
 }
 
 func TestHTTPReceiverMalformedJSON(t *testing.T) {
 	// Setup
 	queue := NewQueue(1000, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
-	receiver := NewHTTPReceiver(queue, testAuth, nil, nil, log)
+	receiver := NewHTTPReceiver(queue, nil, nil, log)
 
 	// Create malformed JSON
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader([]byte(`{invalid json}`)))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader([]byte(`{invalid json}`))), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
@@ -201,10 +183,7 @@ func TestHTTPReceiverOversizedBody(t *testing.T) {
 	// Setup
 	queue := NewQueue(1000, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
-	receiver := NewHTTPReceiver(queue, testAuth, nil, nil, log)
+	receiver := NewHTTPReceiver(queue, nil, nil, log)
 
 	// Create oversized body (>4MB)
 	oversizedBody := make([]byte, 5*1024*1024) // 5MB
@@ -213,8 +192,7 @@ func TestHTTPReceiverOversizedBody(t *testing.T) {
 	}
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(oversizedBody))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(oversizedBody)), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
@@ -232,10 +210,7 @@ func TestHTTPReceiverMissingRequiredFields(t *testing.T) {
 	// Setup
 	queue := NewQueue(1000, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
-	receiver := NewHTTPReceiver(queue, testAuth, nil, nil, log)
+	receiver := NewHTTPReceiver(queue, nil, nil, log)
 
 	// Create signal without trace_id
 	signal := &v1.ArgusSignal{
@@ -252,8 +227,7 @@ func TestHTTPReceiverMissingRequiredFields(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(signalJSON))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(signalJSON)), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
@@ -271,10 +245,7 @@ func TestHTTPReceiverQueueFull(t *testing.T) {
 	// Setup with very small queue
 	queue := NewQueue(1, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
-	receiver := NewHTTPReceiver(queue, testAuth, nil, nil, log)
+	receiver := NewHTTPReceiver(queue, nil, nil, log)
 
 	// Enqueue a signal to fill the queue
 	queue.Enqueue(&v1.ArgusSignal{
@@ -297,8 +268,7 @@ func TestHTTPReceiverQueueFull(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(signalJSON))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(signalJSON)), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
@@ -316,12 +286,9 @@ func TestHTTPReceiverPartialRejection(t *testing.T) {
 	// Setup with small queue
 	queue := NewQueue(2, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
 	metricsReg := prometheus.NewRegistry()
 	ingestMetrics := metrics.NewIngest(metricsReg)
-	receiver := NewHTTPReceiver(queue, testAuth, ingestMetrics, nil, log)
+	receiver := NewHTTPReceiver(queue, ingestMetrics, nil, log)
 
 	// Enqueue one signal to fill the queue partially
 	queue.Enqueue(&v1.ArgusSignal{
@@ -362,8 +329,7 @@ func TestHTTPReceiverPartialRejection(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create request
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(arrayJSON))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader(arrayJSON)), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder
@@ -388,14 +354,10 @@ func TestHTTPReceiverEmptyBody(t *testing.T) {
 	// Setup
 	queue := NewQueue(1000, nil)
 	log := zap.NewNop()
-	testAuth := NewTestAuthValidator(log, map[string]string{
-		"test-key": "test-app",
-	})
-	receiver := NewHTTPReceiver(queue, testAuth, nil, nil, log)
+	receiver := NewHTTPReceiver(queue, nil, nil, log)
 
 	// Create request with empty body
-	req := httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader([]byte("")))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req := withKey(httptest.NewRequest(http.MethodPost, "/v1/signals", bytes.NewReader([]byte(""))), "test-app")
 	req.Header.Set("Content-Type", "application/json")
 
 	// Create response recorder

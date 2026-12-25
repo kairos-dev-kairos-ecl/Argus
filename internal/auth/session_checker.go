@@ -37,6 +37,7 @@ type SessionChecker struct {
 
 type validSession struct {
 	userID string
+	role   string
 	until  time.Time
 }
 
@@ -46,9 +47,10 @@ func NewSessionChecker(store SessionStore, users UserStore, ttl time.Duration) *
 }
 
 // Check returns nil if the session is live, belongs to the user, and the user is
-// active. It returns ErrSessionInvalid if not, and an error that matches
-// ErrAuthUnavailable if it cannot tell. Only valid sessions are cached.
-func (c *SessionChecker) Check(ctx context.Context, sessionID, userID string) error {
+// active and has the role, which is the one in the access token. It returns
+// ErrSessionInvalid if not, and an error that matches ErrAuthUnavailable if it
+// cannot tell. Only valid sessions are cached.
+func (c *SessionChecker) Check(ctx context.Context, sessionID, userID, role string) error {
 	if sessionID == "" || userID == "" {
 		return ErrSessionInvalid
 	}
@@ -57,13 +59,13 @@ func (c *SessionChecker) Check(ctx context.Context, sessionID, userID string) er
 	cached, ok := c.valid[sessionID]
 	invalidations := c.invalidations
 	c.mu.Unlock()
-	if ok && cached.userID == userID && now.Before(cached.until) {
+	if ok && cached.userID == userID && cached.role == role && now.Before(cached.until) {
 		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, storeTimeout) // for the whole check
 	defer cancel()
-	sess, err := c.load(ctx, sessionID, userID, now)
+	sess, err := c.load(ctx, sessionID, userID, role, now)
 	if errors.Is(err, ErrSessionInvalid) {
 		return ErrSessionInvalid
 	}
@@ -79,12 +81,12 @@ func (c *SessionChecker) Check(ctx context.Context, sessionID, userID string) er
 	defer c.mu.Unlock()
 	if c.invalidations == invalidations {
 		c.sweep(now)
-		c.valid[sessionID] = validSession{userID: userID, until: until}
+		c.valid[sessionID] = validSession{userID: userID, role: role, until: until}
 	}
 	return nil
 }
 
-func (c *SessionChecker) load(ctx context.Context, sessionID, userID string, now time.Time) (*Session, error) {
+func (c *SessionChecker) load(ctx context.Context, sessionID, userID, role string, now time.Time) (*Session, error) {
 	id, err := uuid.Parse(userID)
 	if err != nil {
 		return nil, ErrSessionInvalid
@@ -97,7 +99,7 @@ func (c *SessionChecker) load(ctx context.Context, sessionID, userID string, now
 		return nil, ErrSessionInvalid
 	}
 	user, err := c.users.GetUserByID(ctx, id)
-	if errors.Is(err, ErrUserNotFound) || (err == nil && user.Status != "active") {
+	if errors.Is(err, ErrUserNotFound) || (err == nil && (user.Status != "active" || user.Role != role)) {
 		return nil, ErrSessionInvalid
 	}
 	if err != nil {

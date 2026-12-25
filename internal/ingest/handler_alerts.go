@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"go.uber.org/zap"
+
+	"github.com/argusxdr/argus/internal/auth"
 )
 
 func (h *QueryHandler) alertAvailable() bool {
@@ -51,7 +54,7 @@ func (h *QueryHandler) handleListAlerts(w http.ResponseWriter, r *http.Request) 
 
 	rows, err := h.alertRouter.pool.Query(r.Context(), query, args...)
 	if err != nil {
-		jsonError(w, "query failed", http.StatusInternalServerError)
+		h.dbError(w, "failed to list alerts", err)
 		return
 	}
 	defer rows.Close()
@@ -84,9 +87,14 @@ func (h *QueryHandler) handleListAlerts(w http.ResponseWriter, r *http.Request) 
 			&row.Title, &row.Description, &row.SignalIDs, &row.TraceID, &row.IncidentID, &row.Status,
 			&row.SignalCount, &row.FirstSeenAt, &row.LastSeenAt, &row.AcknowledgedAt, &row.ResolvedAt,
 		); err != nil {
+			h.log.Warn("failed to read a row", zap.Error(err))
 			continue
 		}
 		alerts = append(alerts, row)
+	}
+	if err := rows.Err(); err != nil {
+		h.dbError(w, "failed to list alerts", err)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -136,8 +144,12 @@ func (h *QueryHandler) handleGetAlert(w http.ResponseWriter, r *http.Request) {
 		&a.Title, &a.Description, &a.SignalIDs, &a.TraceID, &a.IncidentID, &a.Status, &a.SignalCount,
 		&a.FirstSeenAt, &a.LastSeenAt, &a.AcknowledgedAt, &a.ResolvedAt,
 	)
-	if err != nil {
+	if notFound(err) {
 		jsonError(w, "alert not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		h.dbError(w, "failed to read alert", err)
 		return
 	}
 
@@ -157,16 +169,15 @@ func (h *QueryHandler) handleAcknowledgeAlert(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	result, err := h.alertRouter.pool.Exec(r.Context(), `
+	changed, ok := h.changeAs(w, r, h.alertRouter.pool, auth.PermAlertsAcknowledge, "failed to update alert", `
 		UPDATE alerts
 		SET status = 'acknowledged', acknowledged_at = now()
 		WHERE id = $1 AND status = 'open'
 	`, id)
-	if err != nil {
-		jsonError(w, "update failed", http.StatusInternalServerError)
+	if !ok {
 		return
 	}
-	if result.RowsAffected() == 0 {
+	if changed == 0 {
 		jsonError(w, "alert not found or already acknowledged", http.StatusNotFound)
 		return
 	}

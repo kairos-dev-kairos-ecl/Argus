@@ -20,7 +20,7 @@ import (
 
 // PgUserStore implements UserStore against the users table (migration 007).
 type PgUserStore struct {
-	db *limitedPool
+	db *LimitedPool
 }
 
 // userColumns are the columns scanUser reads.
@@ -32,16 +32,18 @@ const userColumns = `id, email, display_name, role, password_hash, status,
 
 // NewPgUserStore creates a new PgUserStore.
 func NewPgUserStore(db *pgxpool.Pool) *PgUserStore {
-	return &PgUserStore{db: limited(db)}
+	return &PgUserStore{db: Limited(db)}
 }
 
 // CreateUser implements UserStore.
 func (s *PgUserStore) CreateUser(ctx context.Context, user *User) error {
+	lock := lockAccess // for the command line: setup in the browser must not run meanwhile
+	if user.CreatedBy != nil {
+		lock = func(ctx context.Context, tx pgx.Tx) error { return lockAsAdmin(ctx, tx, *user.CreatedBy) }
+	}
 	return s.db.InTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		if user.CreatedBy != nil {
-			if err := lockAsAdmin(ctx, tx, *user.CreatedBy); err != nil {
-				return err
-			}
+		if err := lock(ctx, tx); err != nil {
+			return err
 		}
 		return insertUser(ctx, tx, user)
 	})
@@ -336,7 +338,7 @@ func scanUser(row scannable) (*User, error) {
 
 // PgSessionStore implements SessionStore against the sessions table.
 type PgSessionStore struct {
-	db   *limitedPool
+	db   *LimitedPool
 	idle time.Duration
 }
 
@@ -346,7 +348,7 @@ func NewPgSessionStore(db *pgxpool.Pool, idle time.Duration) *PgSessionStore {
 	if idle == 0 {
 		idle = DefaultSessionIdle
 	}
-	return &PgSessionStore{db: limited(db), idle: idle}
+	return &PgSessionStore{db: Limited(db), idle: idle}
 }
 
 // sessionColumns are the columns scanSession reads.
@@ -584,12 +586,12 @@ func (s *PgSessionStore) RevokeSessionByToken(ctx context.Context, refreshToken 
 
 // PgAuditStore implements AuditStore against the audit_log table (migration 007).
 type PgAuditStore struct {
-	db *limitedPool
+	db *LimitedPool
 }
 
 // NewPgAuditStore creates a new PgAuditStore.
 func NewPgAuditStore(db *pgxpool.Pool) *PgAuditStore {
-	return &PgAuditStore{db: limited(db)}
+	return &PgAuditStore{db: Limited(db)}
 }
 
 func (s *PgAuditStore) LogEntry(ctx context.Context, entry *AuditLogEntry) error {

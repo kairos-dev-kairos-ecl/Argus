@@ -104,7 +104,9 @@ portable_rfc3339() {
   out=$(powershell -NoProfile -Command "[System.DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')" 2>/dev/null)
   out="${out//$'\r'/}"
   [[ -n "$out" ]] && { echo "$out"; return 0; }
-  echo "2026-01-01T00:00:00Z"   # static fallback — valid proto Timestamp, never empty
+  # No fallback to a fixed time: Argus refuses signals that are more than 90 days old
+  echo "cannot tell the time: neither date nor powershell works" >&2
+  return 1
 }
 
 # Portable compact date stamp YYYYMMDDHHMMSS

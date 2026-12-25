@@ -3,6 +3,7 @@ package loader
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,7 @@ type fakeQuerier struct {
 	versionSeq []int64
 	versionIdx int
 	yamls      []string
+	rowsErr    error // ends the rows early
 	// replaceCount tracks how many times ReplaceAll was called (via store).
 }
 
@@ -83,7 +85,7 @@ func (q *fakeQuerier) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
 }
 
 func (q *fakeQuerier) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
-	return &fakeRows{yamls: q.yamls}, nil
+	return &fakeRows{yamls: q.yamls, err: q.rowsErr}, nil
 }
 
 // --- valid minimal rule YAML ---
@@ -120,6 +122,24 @@ func TestDBRuleLoader_RespectsIntervalDefault(t *testing.T) {
 	q := &fakeQuerier{versionSeq: []int64{0}}
 	l := newWithQuerier(q, store, 0, log)
 	assert.Equal(t, 45*time.Second, l.Interval())
+}
+
+// The rules in use must not be replaced by the first few of the new ones.
+func TestDBRuleLoader_KeepsRulesWhenReadIsCutOff(t *testing.T) {
+	store := engine.NewRuleStore()
+	q := &fakeQuerier{versionSeq: []int64{1, 2, 2}, yamls: []string{validRuleYAML}}
+	l := newWithQuerier(q, store, time.Second, zap.NewNop())
+	l.reload(context.Background())
+	require.Len(t, store.All(), 1)
+
+	q.yamls, q.rowsErr = nil, errors.New("connection lost")
+	l.reload(context.Background())
+	assert.Len(t, store.All(), 1)
+
+	// and the next round tries again
+	q.yamls, q.rowsErr = []string{validRuleYAML, strings.Replace(validRuleYAML, "rule-001", "rule-002", 1)}, nil
+	l.reload(context.Background())
+	assert.Len(t, store.All(), 2)
 }
 
 // TestDBRuleLoader_LoadsOnVersionBump verifies rules are loaded when MAX(version) increases.

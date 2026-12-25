@@ -38,18 +38,9 @@ func APIKeyMiddleware(store ApiKeyStore, requiredScope string) func(http.Handler
 			}
 
 			// Check scope if required
-			if requiredScope != "" {
-				hasScope := false
-				for _, scope := range key.Scopes {
-					if scope == requiredScope {
-						hasScope = true
-						break
-					}
-				}
-				if !hasScope {
-					respondWithError(w, http.StatusForbidden, "insufficient scope")
-					return
-				}
+			if requiredScope != "" && !key.HasScope(requiredScope) {
+				respondWithError(w, http.StatusForbidden, "insufficient scope")
+				return
 			}
 
 			// Inject key into context and continue

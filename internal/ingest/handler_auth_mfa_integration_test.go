@@ -16,10 +16,9 @@ import (
 	"time"
 
 	"github.com/argusxdr/argus/internal/auth"
-	"github.com/argusxdr/argus/internal/httpx"
+	"github.com/argusxdr/argus/internal/server"
 	"github.com/argusxdr/argus/internal/storage"
 	"github.com/argusxdr/argus/internal/testdb"
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pquerna/otp/totp"
@@ -75,34 +74,28 @@ func newMFAEnv(t *testing.T) *mfaEnv {
 	checker := auth.NewSessionChecker(sessions, users, auth.SessionCacheTTL)
 
 	svc := &AuthService{
-		UserSvc:    userSvc,
-		UserStore:  users,
-		TokenMgr:   tm,
-		SessionMgr: auth.NewSessionManager(sessions, checker, 0),
-		Sessions:   checker,
+		UserSvc:     userSvc,
+		UserStore:   users,
+		TokenMgr:    tm,
+		SessionMgr:  auth.NewSessionManager(sessions, checker, 0),
+		Sessions:    checker,
+		Setup:       auth.NewSetupManager(userSvc, auth.NewPgSetupStore(pg.Pool), setupCode),
+		APIKeyStore: auth.NewPgAPIKeyStore(pg.Pool),
 	}
 	svc.MFA, err = auth.NewMFAService(auth.NewPgMFAStore(pg.Pool), userSvc, base64.StdEncoding.EncodeToString(kek))
 	require.NoError(t, err)
 	svc.AuditLog = auth.NewAuditLogger(auth.NewPgAuditStore(pg.Pool))
-	return &mfaEnv{t: t, db: pg.Pool, h: newMFAServer(pg.Pool, svc), svc: svc, userID: userID, key: key}
+	return &mfaEnv{t: t, db: pg.Pool, h: newMFAServer(t, pg.Pool, svc), svc: svc, userID: userID, key: key}
 }
 
-func newMFAServer(db *pgxpool.Pool, svc *AuthService) http.Handler {
+func newMFAServer(t *testing.T, db *pgxpool.Pool, svc *AuthService) http.Handler {
 	h := NewQueryHandler(nil, nil, nil)
 	h.SetPool(db)
+	h.SetAlertRouter(NewAlertRouter(db, nil, nil, nil, nil))
 	h.SetAuthService(svc)
 	h.SetRateLimiter(unlimited{})
-	mux := chi.NewRouter()
-	mux.Use(httpx.ClientIP([]string{"192.0.2.1"})) // what httptest requests come from
-	mux.Use(auth.AuthMiddleware(auth.MiddlewareConfig{
-		TokenManager: svc.TokenMgr,
-		Sessions:     svc.Sessions,
-		ExcludedPaths: map[string]bool{"/api/v1/auth/login": true, "/api/v1/auth/mfa/challenge": true,
-			"/api/v1/auth/refresh": true, "/api/v1/auth/setup": true, "/api/v1/auth/logout": true},
-		ExcludedPrefixes: []string{"/api/v1/invite/"},
-	}))
-	h.RegisterRoutes(mux)
-	return mux
+	return newRouter(t, h, server.Config{Tokens: svc.TokenMgr, Sessions: svc.Sessions, APIKeys: svc.APIKeyStore,
+		TrustedProxies: []string{"192.0.2.1"}}) // what httptest requests come from
 }
 
 // unlimited is a resilience.Limiter for tests that sign in often.
@@ -119,7 +112,7 @@ func (e *mfaEnv) otherServer() *mfaEnv {
 	svc := *e.svc
 	svc.Sessions = auth.NewSessionChecker(sessions, svc.UserStore, auth.SessionCacheTTL)
 	svc.SessionMgr = auth.NewSessionManager(sessions, svc.Sessions, 0)
-	return &mfaEnv{t: e.t, db: e.db, h: newMFAServer(e.db, &svc), svc: &svc, userID: e.userID}
+	return &mfaEnv{t: e.t, db: e.db, h: newMFAServer(e.t, e.db, &svc), svc: &svc, userID: e.userID}
 }
 
 // post returns the status and the decoded body.

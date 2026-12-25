@@ -109,7 +109,10 @@ func TestWarnProxies(t *testing.T) {
 
 func TestParsePublicURL(t *testing.T) {
 	for raw, want := range map[string]string{"": "", "https://argus.example.com": "https://argus.example.com",
-		"HTTPS://argus.example.com:8443/": "https://argus.example.com:8443", "http://[::1]:8080": "http://[::1]:8080"} {
+		"HTTPS://argus.example.com:8443/": "https://argus.example.com:8443", "http://[::1]:8080": "http://[::1]:8080",
+		// As browsers write it in Origin
+		"https://Argus.Example.com:443": "https://argus.example.com", "http://a:80/": "http://a", "https://a:80": "https://a:80",
+		"https://[::1]:443": "https://[::1]", "https://a:": "https://a"} {
 		got, err := ParsePublicURL(raw)
 		require.NoError(t, err)
 		assert.Equal(t, want, got)

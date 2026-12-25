@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,12 +11,11 @@ import (
 
 	"github.com/argusxdr/argus/gen/go/argus/v1"
 	"github.com/argusxdr/argus/internal/metrics"
-	"github.com/go-chi/chi/v5"
-	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
-	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -41,25 +41,37 @@ func NewOTLPReceiver(queue *Queue, metrics *metrics.Ingest, log *zap.Logger) *OT
 	}
 }
 
-// RegisterRoutes mounts OTLP endpoints on chi mux.
-// Both endpoints accept:
-//   Content-Type: application/x-protobuf → binary protobuf
-//   Content-Type: application/json       → JSON OTLP
-func (r *OTLPReceiver) RegisterRoutes(mux *chi.Mux) {
-	mux.Post("/v1/traces", http.HandlerFunc(r.handleTraces))
-	mux.Post("/v1/metrics", http.HandlerFunc(r.handleMetrics))
+// maxOTLPBody is as much as a gRPC message can have.
+const maxOTLPBody = 10 << 20
+
+// read returns the app of the API key and the body of a request. It answers the
+// request itself if it reports false. The key must be in the context, as
+// auth.APIKeyMiddleware puts it there.
+func (r *OTLPReceiver) read(w http.ResponseWriter, req *http.Request) (string, []byte, bool) {
+	appID, ok := keyApp(w, req)
+	if !ok {
+		return "", nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxOTLPBody))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		jsonError(w, "request body too large", http.StatusRequestEntityTooLarge)
+	case err != nil:
+		r.log.Warn("failed to read request body", zap.String("app_id", appID), zap.Error(err))
+		jsonError(w, "failed to read request body", http.StatusBadRequest)
+	default:
+		return appID, body, true
+	}
+	return "", nil, false
 }
 
-// handleTraces handles POST /v1/traces (OTLP ExportTraceServiceRequest).
-func (r *OTLPReceiver) handleTraces(w http.ResponseWriter, req *http.Request) {
+// HandleTraces handles POST /v1/traces (OTLP ExportTraceServiceRequest).
+func (r *OTLPReceiver) HandleTraces(w http.ResponseWriter, req *http.Request) {
 	startTime := time.Now()
 
-	// Read request body (no strict size limit for OTLP like HTTP)
-	bodyBytes, err := io.ReadAll(req.Body)
-	if err != nil {
-		r.log.Error("failed to read request body", zap.Error(err))
-		w.Header().Set("Content-Type", "application/x-protobuf")
-		w.WriteHeader(http.StatusBadRequest)
+	appID, bodyBytes, ok := r.read(w, req)
+	if !ok {
 		return
 	}
 
@@ -88,13 +100,14 @@ func (r *OTLPReceiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 	// Convert OTLP spans to ArgusSignals and enqueue
 	var acceptedCount int32
 	var rejectedCount int32
+	var reason string // of a rejection
 
 	for _, resourceSpan := range traceReq.GetResourceSpans() {
 		resource := resourceSpan.GetResource()
 
 		for _, scopeSpan := range resourceSpan.GetScopeSpans() {
 			for _, span := range scopeSpan.GetSpans() {
-				signal := r.mapSpanToSignal(span, resource)
+				signal := r.mapSpanToSignal(span, resource, appID)
 				if signal == nil {
 					rejectedCount++
 					continue
@@ -105,6 +118,11 @@ func (r *OTLPReceiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 					if err == ErrQueueFull {
 						r.log.Warn("queue full, OTLP span rejected", zap.String("span_id", hex.EncodeToString(span.SpanId)))
 						rejectedCount++
+						reason = err.Error()
+					} else if isInvalid(err) {
+						r.log.Warn("span refused", zap.String("span_id", hex.EncodeToString(span.SpanId)), zap.String("app_id", appID), zap.Error(err))
+						rejectedCount++
+						reason = err.Error()
 					} else {
 						r.log.Error("enqueue error", zap.String("span_id", hex.EncodeToString(span.SpanId)), zap.Error(err))
 						rejectedCount++
@@ -139,6 +157,7 @@ func (r *OTLPReceiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 	resp := &collectortrace.ExportTraceServiceResponse{
 		PartialSuccess: &collectortrace.ExportTracePartialSuccess{
 			RejectedSpans: int64(rejectedCount),
+			ErrorMessage:  reason,
 		},
 	}
 
@@ -154,16 +173,12 @@ func (r *OTLPReceiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 	w.Write(respBytes)
 }
 
-// handleMetrics handles POST /v1/metrics (OTLP ExportMetricsServiceRequest).
-func (r *OTLPReceiver) handleMetrics(w http.ResponseWriter, req *http.Request) {
+// HandleMetrics handles POST /v1/metrics (OTLP ExportMetricsServiceRequest).
+func (r *OTLPReceiver) HandleMetrics(w http.ResponseWriter, req *http.Request) {
 	startTime := time.Now()
 
-	// Read request body
-	bodyBytes, err := io.ReadAll(req.Body)
-	if err != nil {
-		r.log.Error("failed to read request body", zap.Error(err))
-		w.Header().Set("Content-Type", "application/x-protobuf")
-		w.WriteHeader(http.StatusBadRequest)
+	_, bodyBytes, ok := r.read(w, req)
+	if !ok {
 		return
 	}
 
@@ -230,10 +245,12 @@ func (r *OTLPReceiver) handleMetrics(w http.ResponseWriter, req *http.Request) {
 	w.Write(respBytes)
 }
 
-// mapSpanToSignal converts an OTLP span to an ArgusSignal.
+// mapSpanToSignal converts an OTLP span to a signal of the app. The service.name of
+// the resource, which may be nil, becomes a custom attribute: services keep the
+// names that they have in OpenTelemetry, and the API key decides the app.
 // Returns nil if the span cannot be mapped (e.g., missing trace_id).
-func (r *OTLPReceiver) mapSpanToSignal(span *tracepb.Span, resource *resourcepb.Resource) *v1.ArgusSignal {
-	if span == nil || resource == nil {
+func (r *OTLPReceiver) mapSpanToSignal(span *tracepb.Span, resource *resourcepb.Resource, app string) *v1.ArgusSignal {
+	if span == nil {
 		return nil
 	}
 
@@ -270,12 +287,6 @@ func (r *OTLPReceiver) mapSpanToSignal(span *tracepb.Span, resource *resourcepb.
 		}
 	}
 
-	// Determine app_id from resource attributes
-	appID := resourceAttrs["service.name"]
-	if appID == "" {
-		appID = "unknown"
-	}
-
 	// Determine layer from span attributes or span name
 	layer := r.inferLayer(span.GetName(), spanAttrs)
 
@@ -284,18 +295,25 @@ func (r *OTLPReceiver) mapSpanToSignal(span *tracepb.Span, resource *resourcepb.
 
 	// Create ArgusSignal
 	signal := &v1.ArgusSignal{
-		SignalId:  fmt.Sprintf("otlp-%s", hex.EncodeToString(span.SpanId)),
-		TraceId:   traceID,
-		SpanId:    hex.EncodeToString(span.SpanId),
-		Layer:     layer,
-		Category:  span.GetName(),
-		Severity:  severity,
+		SignalId: fmt.Sprintf("otlp-%s", hex.EncodeToString(span.SpanId)),
+		TraceId:  traceID,
+		SpanId:   hex.EncodeToString(span.SpanId),
+		Layer:    layer,
+		Category: span.GetName(),
+		Severity: severity,
 		Source: &v1.Source{
-			AppId:      appID,
+			AppId:      app,
 			AppVersion: resourceAttrs["service.version"],
 		},
-		Timestamp: timestamppb.New(spanStartTimeToTime(span.GetStartTimeUnixNano())),
 		IngestedAt: timestamppb.Now(),
+	}
+
+	if start := span.GetStartTimeUnixNano(); start != 0 { // 0 is unknown; the queue sets the time
+		signal.Timestamp = timestamppb.New(spanStartTimeToTime(start))
+	}
+	if service := resourceAttrs["service.name"]; service != "" {
+		signal.Context = &v1.ArgusSignal_ContextL10{ContextL10: &v1.ContextL10{
+			CustomAttributes: map[string]string{"service.name": service}}}
 	}
 
 	// Set parent_span_id if present

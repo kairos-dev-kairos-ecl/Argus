@@ -2,258 +2,178 @@ package ingest
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
-	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+
+	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
+	"github.com/argusxdr/argus/internal/auth"
 )
 
-func TestExtractBearerToken(t *testing.T) {
-	tests := []struct {
-		name   string
-		header string
-		want   string
-	}{
-		{"valid bearer token", "Bearer test-token-123", "test-token-123"},
-		{"missing bearer prefix", "Basic dGVzdDp0ZXN0", ""},
-		{"empty header", "", ""},
-		{"malformed header", "Bearer", ""},
-	}
+// withKey returns the request as auth.APIKeyMiddleware passes it on for a key of
+// the app.
+func withKey(r *http.Request, app string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), auth.APIKeyContextKey, &auth.APIKey{AppID: app}))
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := extractBearerToken(tt.header)
-			assert.Equal(t, tt.want, got)
+// fakeKeys is an auth.ApiKeyStore with the keys in it. Whatever changes keys panics.
+type fakeKeys struct {
+	auth.ApiKeyStore
+	mu   sync.Mutex
+	keys map[string]auth.APIKey // by the key itself
+	err  error
+}
+
+func (f *fakeKeys) GetByHash(_ context.Context, hash string) (*auth.APIKey, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for raw, k := range f.keys {
+		if auth.HashAPIKey(raw) == hash {
+			return &k, f.err
+		}
+	}
+	return nil, f.err
+}
+
+func (*fakeKeys) TouchLastUsed(context.Context, uuid.UUID, time.Time) error { return nil }
+
+// change changes what the store finds from now on.
+func (f *fakeKeys) change(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
+func newFakeKeys() *fakeKeys {
+	past := time.Now().Add(-time.Hour)
+	return &fakeKeys{keys: map[string]auth.APIKey{
+		"key-a":   {AppID: "app-a", Scopes: []string{auth.ScopeSignalsWrite}},
+		"reader":  {AppID: "app-a", Scopes: []string{auth.ScopeSignalsRead}},
+		"none":    {AppID: "app-a"},
+		"revoked": {AppID: "app-a", Scopes: auth.ValidScopes, RevokedAt: &past},
+		"expired": {AppID: "app-a", Scopes: auth.ValidScopes, ExpiresAt: &past},
+	}}
+}
+
+// grpcClient returns a client of a real server with the interceptor.
+func grpcClient(t *testing.T, keys auth.ApiKeyStore, queue *Queue, recheck time.Duration) v1.IngestServiceClient {
+	t.Helper()
+	srv := grpc.NewServer(grpc.StreamInterceptor(grpcKeyInterceptor(keys, recheck, nil)))
+	v1.RegisterIngestServiceServer(srv, NewGRPCReceiver(queue, nil, nil))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return v1.NewIngestServiceClient(conn)
+}
+
+func openStream(t *testing.T, client v1.IngestServiceClient, header ...string) v1.IngestService_StreamSignalsClient {
+	t.Helper()
+	stream, err := client.StreamSignals(metadata.AppendToOutgoingContext(t.Context(), header...))
+	require.NoError(t, err)
+	return stream
+}
+
+func namedSignal(id, app string) *v1.ArgusSignal {
+	return &v1.ArgusSignal{SignalId: id, TraceId: "t", Source: &v1.Source{AppId: app}}
+}
+
+func TestGRPC_NeedsAKeyThatMayWrite(t *testing.T) {
+	keys, queue := newFakeKeys(), NewQueue(10, nil)
+	client := grpcClient(t, keys, queue, time.Hour)
+	refused := func(want codes.Code, header ...string) {
+		t.Helper()
+		stream := openStream(t, client, header...)
+		_ = stream.Send(namedSignal("s", "app-a"))
+		_, err := stream.CloseAndRecv()
+		assert.Equal(t, want, status.Code(err), "%v: %v", header, err)
+	}
+	refused(codes.Unauthenticated)
+	refused(codes.Unauthenticated, "authorization", "Basic key-a")
+	refused(codes.Unauthenticated, "authorization", "Bearer ")
+	for key, want := range map[string]codes.Code{
+		"unknown": codes.Unauthenticated, "revoked": codes.Unauthenticated, "expired": codes.Unauthenticated,
+		"reader": codes.PermissionDenied, "none": codes.PermissionDenied,
+	} {
+		refused(want, "authorization", "Bearer "+key)
+	}
+	keys.change(func() { keys.err = errors.New("dial tcp 10.1.2.3: refused") })
+	stream := openStream(t, client, "authorization", "Bearer key-a")
+	_, err := stream.CloseAndRecv()
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.NotContains(t, err.Error(), "10.1.2.3")
+	assert.Zero(t, queue.Depth())
+}
+
+func TestGRPC_MismatchEndsTheStream(t *testing.T) {
+	for name, other := range map[string]string{"another app": "app-b", "letter case": "App-a", "spaces": " app-a "} {
+		t.Run(name, func(t *testing.T) {
+			queue := NewQueue(10, nil)
+			stream := openStream(t, grpcClient(t, newFakeKeys(), queue, time.Hour), "authorization", "Bearer key-a")
+			for _, sig := range []*v1.ArgusSignal{namedSignal("1", "app-a"), namedSignal("2", ""), {SignalId: "3", TraceId: "t"},
+				namedSignal("4", other), namedSignal("5", "app-a")} {
+				if stream.Send(sig) != nil {
+					break // the server has ended the stream already
+				}
+			}
+			_, err := stream.CloseAndRecv()
+			assert.Equal(t, codes.PermissionDenied, status.Code(err))
+			assert.ErrorContains(t, err, `belongs to app "app-a"`)
+			assert.ErrorContains(t, err, "3 signals were accepted")
+			assert.NotContains(t, err.Error(), "app-b")
+			require.Equal(t, 3, queue.Depth())
+			for range 3 {
+				sig, err := queue.Dequeue(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, "app-a", sig.GetSource().GetAppId())
+			}
 		})
 	}
 }
 
-func TestAuthValidator_ValidateKey_TestMode(t *testing.T) {
-	// Create test validator with test mode enabled
-	testAppIDs := map[string]string{
-		"test-key-1": "app-1",
-		"test-key-2": "app-2",
+// A stream can stay open for days.
+func TestGRPC_KeyStopsWorkingOnAnOpenStream(t *testing.T) {
+	assert.LessOrEqual(t, apiKeyRecheck, 30*time.Second)
+	for name, tc := range map[string]struct {
+		change func(*fakeKeys)
+		want   codes.Code
+	}{
+		"revoked":           {func(k *fakeKeys) { delete(k.keys, "key-a") }, codes.Unauthenticated},
+		"scope lost":        {func(k *fakeKeys) { k.keys["key-a"] = k.keys["reader"] }, codes.PermissionDenied},
+		"cannot be checked": {func(k *fakeKeys) { k.err = errors.New("gone") }, codes.Unavailable},
+		"still good":        {func(*fakeKeys) {}, codes.OK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			keys, queue := newFakeKeys(), NewQueue(10, nil)
+			stream := openStream(t, grpcClient(t, keys, queue, 0), "authorization", "Bearer key-a")
+			require.NoError(t, stream.Send(namedSignal("1", "app-a")))
+			require.Eventually(t, func() bool { return queue.Depth() == 1 }, 10*time.Second, time.Millisecond)
+
+			keys.change(func() { tc.change(keys) })
+			_ = stream.Send(namedSignal("2", "app-a"))
+			_, err := stream.CloseAndRecv()
+			assert.Equal(t, tc.want, status.Code(err), "%v", err)
+			if tc.want == codes.OK {
+				assert.Equal(t, 2, queue.Depth())
+				return
+			}
+			assert.ErrorContains(t, err, "1 signals were accepted")
+			assert.Equal(t, 1, queue.Depth())
+		})
 	}
-	av := NewTestAuthValidator(zap.NewNop(), testAppIDs)
-	assert.NotNil(t, av)
-
-	// Test with valid key
-	appID, err := av.ValidateKey(context.Background(), "test-key-1")
-	assert.NoError(t, err)
-	assert.Equal(t, "app-1", appID)
-
-	// Test with invalid key
-	_, err2 := av.ValidateKey(context.Background(), "invalid-key")
-	assert.Error(t, err2)
-
-	// Test with empty key
-	_, err3 := av.ValidateKey(context.Background(), "")
-	assert.Error(t, err3)
-	assert.Equal(t, "api key cannot be empty", err3.Error())
-}
-
-func TestAuthValidator_HTTPMiddleware(t *testing.T) {
-	av := NewTestAuthValidator(zap.NewNop(), map[string]string{"valid-key": "app-1"})
-
-	// Test 1: Missing authorization header
-	middleware := av.HTTPMiddleware()
-	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	assert.Equal(t, http.StatusUnauthorized, rec.Code)
-	assert.Equal(t, `{"error":"unauthenticated"}`, rec.Body.String())
-
-	// Test 2: Malformed authorization header
-	handler2 := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req2 := httptest.NewRequest(http.MethodGet, "/test", nil)
-	req2.Header.Set("Authorization", "Basic invalid")
-	rec2 := httptest.NewRecorder()
-	handler2.ServeHTTP(rec2, req2)
-
-	assert.Equal(t, http.StatusUnauthorized, rec2.Code)
-}
-
-func TestAppIDFromContext(t *testing.T) {
-	// Test with appID in context
-	ctx := context.WithValue(context.Background(), appIDKey, "test-app-id")
-	appID, ok := AppIDFromContext(ctx)
-	assert.True(t, ok)
-	assert.Equal(t, "test-app-id", appID)
-
-	// Test without appID in context
-	ctx2 := context.Background()
-	_, ok2 := AppIDFromContext(ctx2)
-	assert.False(t, ok2)
-}
-
-func TestWrappedServerStream_Context(t *testing.T) {
-	// Create a mock ServerStream
-	mockStream := &mockServerStream{
-		ctx: context.Background(),
-	}
-
-	// Create a wrapped stream with modified context
-	newCtx := context.WithValue(context.Background(), appIDKey, "test-app")
-	wrapped := &wrappedServerStream{
-		ServerStream: mockStream,
-		ctx:          newCtx,
-	}
-
-	// Verify the context is the wrapped one
-	assert.Equal(t, newCtx, wrapped.Context())
-	assert.NotEqual(t, mockStream.Context(), wrapped.Context())
-}
-
-func TestGRPCStreamInterceptor(t *testing.T) {
-	av := NewTestAuthValidator(zap.NewNop(), map[string]string{"valid-key": "app-1"})
-	interceptor := av.GRPCStreamInterceptor()
-
-	// Test 1: Missing metadata
-	mockStream := &mockServerStream{
-		ctx: context.Background(),
-	}
-
-	err := interceptor(nil, mockStream, &grpc.StreamServerInfo{}, func(srv interface{}, ss grpc.ServerStream) error {
-		return nil
-	})
-
-	assert.Error(t, err)
-	st, ok := status.FromError(err)
-	assert.True(t, ok)
-	assert.Equal(t, codes.Unauthenticated, st.Code())
-
-	// Test 2: Missing authorization header
-	mockStream2 := &mockServerStream{
-		ctx: metadata.NewIncomingContext(context.Background(), metadata.MD{}),
-	}
-
-	err2 := interceptor(nil, mockStream2, &grpc.StreamServerInfo{}, func(srv interface{}, ss grpc.ServerStream) error {
-		return nil
-	})
-
-	assert.Error(t, err2)
-	st2, ok2 := status.FromError(err2)
-	assert.True(t, ok2)
-	assert.Equal(t, codes.Unauthenticated, st2.Code())
-
-	// Test 3: Invalid authorization header format
-	md := metadata.Pairs("authorization", "Basic invalid")
-	mockStream3 := &mockServerStream{
-		ctx: metadata.NewIncomingContext(context.Background(), md),
-	}
-
-	err3 := interceptor(nil, mockStream3, &grpc.StreamServerInfo{}, func(srv interface{}, ss grpc.ServerStream) error {
-		return nil
-	})
-
-	assert.Error(t, err3)
-	st3, ok3 := status.FromError(err3)
-	assert.True(t, ok3)
-	assert.Equal(t, codes.Unauthenticated, st3.Code())
-}
-
-// Mock ServerStream for testing
-type mockServerStream struct {
-	ctx context.Context
-}
-
-func (m *mockServerStream) SetHeader(metadata.MD) error {
-	return nil
-}
-
-func (m *mockServerStream) SendHeader(metadata.MD) error {
-	return nil
-}
-
-func (m *mockServerStream) SetTrailer(metadata.MD) {
-}
-
-func (m *mockServerStream) Context() context.Context {
-	return m.ctx
-}
-
-func (m *mockServerStream) SendMsg(interface{}) error {
-	return nil
-}
-
-func (m *mockServerStream) RecvMsg(interface{}) error {
-	return nil
-}
-
-// Test bcrypt key hashing integration
-func TestAuthValidator_BcryptIntegration(t *testing.T) {
-	// This test demonstrates the bcrypt pattern used in ValidateKey
-	rawKey := "test-api-key-12345"
-
-	// Hash the key
-	hash, err := bcrypt.GenerateFromPassword([]byte(rawKey), bcrypt.DefaultCost)
-	require.NoError(t, err)
-
-	// Verify the hash matches
-	err = bcrypt.CompareHashAndPassword(hash, []byte(rawKey))
-	assert.NoError(t, err)
-
-	// Verify wrong key doesn't match
-	err2 := bcrypt.CompareHashAndPassword(hash, []byte("wrong-key"))
-	assert.Error(t, err2)
-}
-
-// Test cache TTL behavior
-func TestAuthValidator_CacheTTL(t *testing.T) {
-	av := NewTestAuthValidator(zap.NewNop(), map[string]string{"test-key": "app-1"})
-
-	// Manually populate cache with expired entry
-	expiredTime := time.Now().Add(-1 * time.Second)
-	av.cache.Store("expired-key", cachedKey{
-		appID:     "app-1",
-		expiresAt: expiredTime,
-	})
-
-	// Attempt to validate should fail (expired in cache)
-	_, err := av.ValidateKey(context.Background(), "expired-key")
-	assert.Error(t, err)
-	assert.Equal(t, "api key expired", err.Error())
-
-	// Cache entry should be deleted
-	_, ok := av.cache.Load("expired-key")
-	assert.False(t, ok)
-}
-
-// Test revoked key caching
-func TestAuthValidator_RevokedKey(t *testing.T) {
-	av := NewTestAuthValidator(zap.NewNop(), map[string]string{"revoked-key": "app-1"})
-
-	// Manually populate cache with revoked entry
-	revokedTime := time.Now().Add(-1 * time.Hour)
-	av.cache.Store("revoked-key", cachedKey{
-		appID:     "app-1",
-		expiresAt: time.Now().Add(1 * time.Hour),
-		revokedAt: &revokedTime,
-	})
-
-	// Attempt to validate should fail (revoked)
-	_, err := av.ValidateKey(context.Background(), "revoked-key")
-	assert.Error(t, err)
-	assert.Equal(t, "api key revoked", err.Error())
-
-	// Cache entry should be deleted
-	_, ok := av.cache.Load("revoked-key")
-	assert.False(t, ok)
 }

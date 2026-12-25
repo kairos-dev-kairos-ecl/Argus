@@ -6,20 +6,15 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/argusxdr/argus/internal/httpx"
-	"github.com/go-chi/chi/v5"
+	"github.com/argusxdr/argus/internal/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // newLimitedRouter mounts the routes with nothing behind them, so that a request
 // that is not limited gets 401 or 503. All of it is as NewQueryHandler sets it up.
-func newLimitedRouter(trusted ...string) http.Handler {
-	h := NewQueryHandler(nil, nil, nil)
-	mux := chi.NewRouter()
-	mux.Use(httpx.ClientIP(trusted))
-	h.RegisterRoutes(mux)
-	return mux
+func newLimitedRouter(t *testing.T, trusted ...string) http.Handler {
+	return newRouter(t, NewQueryHandler(nil, nil, nil), server.Config{TrustedProxies: trusted})
 }
 
 func requestFrom(h http.Handler, remoteAddr, path string, headers ...string) *httptest.ResponseRecorder {
@@ -36,7 +31,7 @@ func requestFrom(h http.Handler, remoteAddr, path string, headers ...string) *ht
 }
 
 func TestRoutes_LimitedByClient(t *testing.T) {
-	h := newLimitedRouter()
+	h := newLimitedRouter(t)
 	for path, limit := range map[string]int{"/api/v1/auth/login": 5, "/api/v1/auth/mfa/challenge": 5,
 		"/api/v1/auth/setup": 5, "/api/v1/invite/{n}/accept": 5, "/api/v1/auth/refresh": 30, "/api/v1/auth/logout": 60} {
 		t.Run(path, func(t *testing.T) {
@@ -84,7 +79,7 @@ func TestRoutes_LimitedBehindAProxy(t *testing.T) {
 		"clients that are unknown": {"unknown", "203.0.113.1:4711", true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h := newLimitedRouter("10.0.0.0/8")
+			h := newLimitedRouter(t, "10.0.0.0/8")
 			for range 5 {
 				require.Equal(t, http.StatusServiceUnavailable,
 					requestFrom(h, "10.0.0.1:1", login, "X-Forwarded-For", tc.first).Code)
@@ -98,9 +93,24 @@ func TestRoutes_LimitedBehindAProxy(t *testing.T) {
 	}
 }
 
+// A page of another site must not use up what its visitors are allowed, or sign
+// them in to somebody else's account.
+func TestRoutes_OtherSitesAreRefusedBeforeTheLimit(t *testing.T) {
+	h := newLimitedRouter(t)
+	for _, path := range []string{"/api/v1/auth/refresh", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/invite/x/accept"} {
+		for range 100 {
+			require.Equal(t, http.StatusForbidden, requestFrom(h, "192.0.2.1:1", path, "Sec-Fetch-Site", "cross-site").Code)
+		}
+		assert.NotContains(t, []int{http.StatusForbidden, http.StatusTooManyRequests},
+			requestFrom(h, "192.0.2.1:1", path, "Sec-Fetch-Site", "same-origin").Code, path)
+		assert.NotContains(t, []int{http.StatusForbidden, http.StatusTooManyRequests},
+			requestFrom(h, "192.0.2.1:1", path).Code, "%s, not a browser", path)
+	}
+}
+
 func TestCSRFToken_SameInHeaderCookieAndBody(t *testing.T) {
 	w := httptest.NewRecorder()
-	newLimitedRouter().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/auth/csrf-token", nil))
+	newLimitedRouter(t).ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/auth/csrf-token", nil))
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Len(t, w.Result().Cookies(), 1)
 	token := w.Result().Cookies()[0].Value

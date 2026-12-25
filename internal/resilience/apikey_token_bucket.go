@@ -5,15 +5,17 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/google/uuid"
+
 	"github.com/argusxdr/argus/internal/auth"
 )
 
-// APIKeyTokenBucketLimiter keeps one TokenBucket per api_key_prefix.
-// Keys: "tb:signals:{api_key_prefix}". Burst=100, rate=10000/sec.
+// APIKeyTokenBucketLimiter keeps one TokenBucket per API key, by its ID: prefixes
+// are for people to tell keys apart, and two keys can have the same.
 // This limiter is used to enforce per-API-key rate limiting on signal ingest endpoints.
 type APIKeyTokenBucketLimiter struct {
 	mu      sync.Mutex
-	buckets map[string]*TokenBucket
+	buckets map[uuid.UUID]*TokenBucket
 	rate    float64
 	burst   float64
 }
@@ -23,21 +25,20 @@ type APIKeyTokenBucketLimiter struct {
 // burst: maximum bucket capacity (e.g., 100 for 100 requests burst)
 func NewAPIKeyTokenBucketLimiter(rate, burst float64) *APIKeyTokenBucketLimiter {
 	return &APIKeyTokenBucketLimiter{
-		buckets: make(map[string]*TokenBucket),
+		buckets: make(map[uuid.UUID]*TokenBucket),
 		rate:    rate,
 		burst:   burst,
 	}
 }
 
-// bucketFor returns the TokenBucket for the given prefix, creating one if needed.
-// It uses lock-free read-first approach for efficiency on the hot path.
-func (l *APIKeyTokenBucketLimiter) bucketFor(prefix string) *TokenBucket {
+// bucketFor returns the TokenBucket for the given key, creating one if needed.
+func (l *APIKeyTokenBucketLimiter) bucketFor(id uuid.UUID) *TokenBucket {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b, ok := l.buckets[prefix]
+	b, ok := l.buckets[id]
 	if !ok {
 		b = NewTokenBucket(l.rate, l.burst)
-		l.buckets[prefix] = b
+		l.buckets[id] = b
 	}
 	return b
 }
@@ -55,13 +56,7 @@ func (l *APIKeyTokenBucketLimiter) Middleware() func(http.Handler) http.Handler 
 				return
 			}
 
-			// Get or create bucket for this API key prefix
-			// Naming convention documented: tb:signals:{api_key_prefix}
-			// The bucket map uses k.KeyPrefix directly as the key
-			bucketKey := "tb:signals:" + k.KeyPrefix
-			_ = bucketKey // key name is documented; internal map uses k.KeyPrefix
-
-			b := l.bucketFor(k.KeyPrefix)
+			b := l.bucketFor(k.ID)
 
 			// Check if request is allowed
 			if !b.Allow() {

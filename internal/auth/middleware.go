@@ -26,41 +26,27 @@ const claimsKey contextKey = "argus_claims"
 
 // SessionValidator checks the session of an access token, as SessionChecker does.
 type SessionValidator interface {
-	// Check returns nil for a valid session. An error that matches
-	// ErrSessionInvalid is answered with 401 and any other with 503.
-	Check(ctx context.Context, sessionID, userID string) error
+	// Check returns nil for a valid session of a user who has the role. An error
+	// that matches ErrSessionInvalid is answered with 401 and any other with 503.
+	Check(ctx context.Context, sessionID, userID, role string) error
 }
 
 // MiddlewareConfig holds configuration for auth middleware
 type MiddlewareConfig struct {
-	TokenManager     *TokenManager
-	Sessions         SessionValidator // required
-	Logger           *zap.Logger
-	ExcludedPaths    map[string]bool
-	ExcludedPrefixes []string // path prefix exclusions for parameterised routes
+	TokenManager *TokenManager
+	Sessions     SessionValidator // required
+	Logger       *zap.Logger
 }
 
 // AuthMiddleware validates JWT tokens, and the sessions they belong to, in HTTP
-// requests. It panics if it is given nothing to check them with.
+// requests. It has no exceptions: internal/server attaches it to the routes that
+// need it. It panics if it is given nothing to check them with.
 func AuthMiddleware(cfg MiddlewareConfig) func(next http.Handler) http.Handler {
 	if cfg.TokenManager == nil || cfg.Sessions == nil {
 		panic("auth: AuthMiddleware needs a TokenManager and Sessions")
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Check if path is excluded (exact match)
-			if cfg.ExcludedPaths != nil && cfg.ExcludedPaths[r.URL.Path] {
-				next.ServeHTTP(w, r)
-				return
-			}
-			// Check if path starts with an excluded prefix (parameterised routes)
-			for _, prefix := range cfg.ExcludedPrefixes {
-				if strings.HasPrefix(r.URL.Path, prefix) {
-					next.ServeHTTP(w, r)
-					return
-				}
-			}
-
 			// Extract token from Authorization header
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
@@ -87,7 +73,7 @@ func AuthMiddleware(cfg MiddlewareConfig) func(next http.Handler) http.Handler {
 			}
 
 			// The token alone does not tell whether its session has ended
-			if err := cfg.Sessions.Check(r.Context(), claims.SessionID, claims.UserID.String()); err != nil {
+			if err := cfg.Sessions.Check(r.Context(), claims.SessionID, claims.UserID.String(), claims.Role); err != nil {
 				if errors.Is(err, ErrSessionInvalid) {
 					http.Error(w, "session ended", http.StatusUnauthorized)
 					return
@@ -127,31 +113,6 @@ func GetClaimsFromContext(ctx context.Context) *Claims {
 	return claims
 }
 
-// RequireRole middleware ensures user has the specified role
-func RequireRole(roles ...string) func(next http.Handler) http.Handler {
-	roleMap := make(map[string]bool)
-	for _, r := range roles {
-		roleMap[r] = true
-	}
-
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			claims := GetUserFromContext(r)
-			if claims == nil {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-
-			if !roleMap[claims.Role] {
-				http.Error(w, "forbidden", http.StatusForbidden)
-				return
-			}
-
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
 // RequirePermission middleware ensures user has the specified permission
 func RequirePermission(permission string) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -162,15 +123,10 @@ func RequirePermission(permission string) func(next http.Handler) http.Handler {
 				return
 			}
 
-			hasPermission := false
-			for _, p := range claims.Permissions {
-				if p == permission {
-					hasPermission = true
-					break
-				}
-			}
-
-			if !hasPermission {
+			// The role, which SessionChecker has compared with the database at most
+			// SessionCacheTTL ago. The list of permissions in the token can be from an
+			// older version of the server
+			if !NewPermissionChecker().HasPermission(claims.Role, permission) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
@@ -186,8 +142,7 @@ func hashToken(token string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// RequireAuth is AuthMiddleware without excluded paths: the outer router attaches
-// it only to protected subtrees.
+// RequireAuth is AuthMiddleware.
 func RequireAuth(tm *TokenManager, sessions SessionValidator, log *zap.Logger) func(http.Handler) http.Handler {
 	return AuthMiddleware(MiddlewareConfig{TokenManager: tm, Sessions: sessions, Logger: log})
 }

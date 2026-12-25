@@ -392,7 +392,7 @@ func TestRefresh_ReuseEndsTheSession(t *testing.T) {
 func TestNewAccounts_GetASession(t *testing.T) {
 	t.Run("invite", func(t *testing.T) {
 		e := newMFAEnv(t)
-		raw, _, err := auth.NewInviteService(auth.NewPgInviteStore(e.db), nil).
+		raw, _, err := auth.NewInviteService(auth.NewPgInviteStore(auth.Limited(e.db)), nil).
 			CreateInvite(context.Background(), "new@example.com", auth.RoleViewer, e.userID)
 		require.NoError(t, err)
 		w := postJSON(t, e.h, "/api/v1/invite/"+raw+"/accept", "",
@@ -404,10 +404,8 @@ func TestNewAccounts_GetASession(t *testing.T) {
 		assert.Equal(t, http.StatusOK, status)
 	})
 	t.Run("setup", func(t *testing.T) {
-		e := newMFAEnv(t)
-		e.exec(`DELETE FROM users`)
-		w := postJSON(t, e.h, "/api/v1/auth/setup", "", map[string]string{"email": "admin@example.com",
-			"password": uuid.NewString(), "display_name": "A", "instance_name": "i", "app_name": "a"})
+		e := newSetupEnv(t)
+		w := e.setUp(nil)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		access, cookie := tokensOf(t, w)
 		assert.Equal(t, http.StatusOK, e.call("GET", sessionsPath, access))

@@ -12,8 +12,9 @@ import (
 const CSRFCookieName = "csrf_token"
 
 // ParsePublicURL checks the setting server.public_url, the address that users open,
-// and returns it without a slash at the end. It may be empty. The error does not
-// contain the value, which could have a password in it.
+// and returns it as browsers write an origin: in lower case, without a slash at the
+// end or the usual port. It may be empty. The error does not contain the value,
+// which could have a password in it.
 func ParsePublicURL(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
@@ -23,7 +24,9 @@ func ParsePublicURL(raw string) (string, error) {
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("must be a scheme and a host, such as https://argus.example.com")
 	}
-	return u.Scheme + "://" + u.Host, nil
+	host := strings.ToLower(u.Host)
+	host = strings.TrimSuffix(host, map[string]string{"http": ":80", "https": ":443"}[u.Scheme])
+	return u.Scheme + "://" + strings.TrimSuffix(host, ":"), nil
 }
 
 // CookiePolicy makes and reads the cookies of a login. PublicURL decides whether

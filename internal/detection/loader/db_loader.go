@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/argusxdr/argus/internal/detection/engine"
 )
 
@@ -29,7 +30,7 @@ type DBRuleLoader struct {
 
 // New constructs a DBRuleLoader. If interval is <= 0, it defaults to 45s (D-08).
 func New(pool *pgxpool.Pool, store *engine.RuleStore, interval time.Duration, log *zap.Logger) *DBRuleLoader {
-	return newWithQuerier(pool, store, interval, log)
+	return newWithQuerier(auth.Limited(pool), store, interval, log)
 }
 
 // newWithQuerier is the internal constructor accepting the querier interface (used by tests).
@@ -102,6 +103,11 @@ func (l *DBRuleLoader) reload(ctx context.Context) {
 			continue
 		}
 		rules = append(rules, r)
+	}
+	if err := rows.Err(); err != nil {
+		// Some rules are missing, so the ones in use stay
+		l.log.Warn("rule reload failed", zap.Error(err))
+		return
 	}
 
 	l.store.ReplaceAll(rules)

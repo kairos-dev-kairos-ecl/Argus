@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -12,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/argusxdr/argus/internal/auth"
-	"github.com/go-chi/chi/v5"
+	"github.com/argusxdr/argus/internal/server"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -40,10 +39,7 @@ func newMFATestRouter(t *testing.T) (http.Handler, *auth.TokenManager) {
 		auth.NewUserService(nil, nil), base64.StdEncoding.EncodeToString(kek))
 	require.NoError(t, err)
 
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	tm := auth.NewTokenManager(auth.TokenConfig{PrivateKey: key, PublicKey: &key.PublicKey})
-
+	tm := newTokenManager(t)
 	h := NewQueryHandler(nil, nil, nil)
 	h.SetAuthService(&AuthService{
 		MFA:        mfa,
@@ -52,14 +48,7 @@ func newMFATestRouter(t *testing.T) (http.Handler, *auth.TokenManager) {
 		Sessions:   auth.NewSessionChecker(nil, nil, 0),
 	})
 
-	mux := chi.NewRouter()
-	mux.Use(auth.AuthMiddleware(auth.MiddlewareConfig{
-		TokenManager:  tm,
-		Sessions:      anySession{},
-		ExcludedPaths: map[string]bool{"/api/v1/auth/mfa/challenge": true},
-	}))
-	h.RegisterRoutes(mux)
-	return mux, tm
+	return newRouter(t, h, server.Config{Tokens: tm}), tm
 }
 
 func postJSON(t *testing.T, h http.Handler, path, bearer string, body any) *httptest.ResponseRecorder {

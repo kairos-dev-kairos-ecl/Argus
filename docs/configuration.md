@@ -29,12 +29,12 @@ server:
   public_url: ""   # such as "https://argus.example.com"
   # Addresses and ranges of the proxies in front of Argus, and of nothing else
   trusted_proxies: []   # such as ["10.0.0.5", "fd00:1::/64"]
+  metrics:
+    # Where Prometheus metrics are served, without a login. See "Metrics"
+    addr: "127.0.0.1:9091"   # argus ingest: 127.0.0.1:9092
   # HTTP read/write timeout
   read_timeout:  "30s"
   write_timeout: "60s"
-  # Enable development mode: in-memory storage, hardcoded auth key "dev-key-argus"
-  # NEVER use dev mode in production
-  dev: false
 
 storage:
   clickhouse:
@@ -82,8 +82,6 @@ ingest:
   # Max message sizes
   max_grpc_message_bytes: 10485760   # 10MB
   max_http_body_bytes:    4194304    # 4MB
-  # API key cache TTL in Redis
-  auth_cache_ttl: "5m"
   # Worker pool size (0 = GOMAXPROCS × 2)
   worker_count: 0
 
@@ -149,10 +147,6 @@ logging:
   # Destination: stdout or a file path
   output: "stdout"
 
-metrics:
-  # Prometheus metrics endpoint
-  enabled: true
-  path:    "/metrics"
 ```
 
 ---
@@ -174,6 +168,7 @@ Every config key can be overridden with an environment variable prefixed `ARGUS_
 | `ingest.batch_size` | `ARGUS_INGEST_BATCH_SIZE` |
 | `server.public_url` | `ARGUS_SERVER_PUBLIC_URL` |
 | `server.trusted_proxies` | `ARGUS_SERVER_TRUSTED_PROXIES` (separated by commas) |
+| `server.metrics.addr` | `ARGUS_SERVER_METRICS_ADDR` |
 | `server.data_dir` | `ARGUS_SERVER_DATA_DIR` |
 | `database.postgres.dsn` | `ARGUS_DATABASE_POSTGRES_DSN` |
 | `database.postgres.retry_for` | `ARGUS_DATABASE_POSTGRES_RETRY_FOR` |
@@ -235,6 +230,12 @@ Set both of these if a reverse proxy or load balancer is in front of Argus. Neit
 - Without this setting, all users behind the proxy count as one client and share the rate limits below. The server warns about it when such a request arrives.
 - List only the addresses of the proxies themselves, never a network that has users in it. Anybody in a trusted range can choose the address that Argus sees: they avoid the rate limits, and the forged address is stored with their session and in the audit log. The server warns at startup about an IPv4 range of /16 or larger and an IPv6 range of /48 or larger, and does not start with `0.0.0.0/0` or `::/0`.
 
+### Requests from other sites
+
+The server refuses with 403 whatever a page of another site sends, except for GET and HEAD, which change nothing. A page belongs to Argus if it comes from the address that the request goes to, or from `server.public_url`: set that if your proxy does not pass on the `Host` header. Programs that are not browsers are not affected. The server never allows other sites to read its answers.
+
+The flag `--dev` makes an exception for the Vite development server at `http://localhost:5173` and `http://127.0.0.1:5173`. Do not use it for a server that others can reach.
+
 ### Rate limits
 
 | Requests | Limit | Counted per |
@@ -268,23 +269,64 @@ services:
 
 | Endpoint | Auth | Returns |
 |----------|------|---------|
-| `GET /health` | None | `{"status":"healthy", "clickhouse":{...}, "postgres":{...}, "redis":{...}}` |
-| `GET /metrics` | None | Prometheus text format |
+| `GET /health` | None | `{"status":"healthy"}` or `{"status":"degraded"}` |
+| `GET /api/v1/health/details` | Any signed-in user | The status of each component |
 
-`/health` returns HTTP 200 if all components are reachable, HTTP 503 if any component is degraded. Use this as your load balancer health check.
+Both return HTTP 200 as long as the server runs, also if a component is down, and answer within about 2 seconds. A result is used again for a second. Use `/health` as your load balancer health check.
 
-A degraded component produces output like:
+The details look like this. The causes are in the server log.
 
 ```json
 {
   "status": "degraded",
-  "clickhouse": {"status": "ok", "latency_ms": 54},
-  "postgres":   {"status": "ok", "latency_ms": 1},
-  "redis":      {"status": "error", "error": "dial tcp: connection refused"}
+  "components": {
+    "clickhouse": {"status": "healthy", "latency_ms": 54},
+    "postgres":   {"status": "healthy", "latency_ms": 1},
+    "redis":      {"status": "unhealthy", "error": "no answer in time"}
+  }
 }
 ```
 
+The error is `unavailable`, `no answer in time`, or `not connected` if ClickHouse or Redis could not be reached when the server started. Restart the server in that case.
+
 Redis degradation is non-fatal — ingest continues. ClickHouse degradation means signals cannot be persisted. If PostgreSQL goes away while the server runs, requests that need a login get 503 until it is back, those with a recently checked login after up to 30 seconds.
+
+---
+
+## API keys
+
+Programs send signals with an API key in the `X-Argus-API-Key` header. Over gRPC, which only `argus ingest` offers, it is `authorization: Bearer <key>` in the metadata.
+
+- A key is for one app, and has one or both of the scopes `signals:write` and `signals:read`. Creating an app gives you a first key that may send. Argus shows a key once and stores only its hash.
+- Signals that name no app get the app of the key. If one signal in a request names another app, even if only letter case or spaces differ, Argus refuses the request with 403 and accepts none of it. Over gRPC the stream ends, and the error says how many signals had been accepted.
+- A signal in a batch that is not valid JSON for a signal is rejected by itself, whatever app it may name. It is not stored.
+- Numbers that are NaN or infinite are removed from signals before they are stored. The rest of the signal is kept. The metric `argus_signal_numbers_dropped_total` counts these numbers.
+- A signal without a `timestamp` gets the time at which Argus received it. Signals are deleted 90 days after their timestamp.
+- A signal whose `timestamp` is more than 90 days before or more than 24 hours after the time of the server is not valid and is not stored. The metric `argus_signals_dropped_total{reason="timestamp"}` counts these signals. If many are refused, check the clock of the sender.
+- A signal may have at most 8 MB, with 16 bytes more counted for each element of a list or map. A larger one is not valid and is not stored. The metric `argus_signals_dropped_total{reason="too_large"}` counts these signals. The limits for a whole request still apply: 4 MB for `POST /v1/signals`, 10 MB for gRPC and OTLP.
+- With OTLP the key decides the app too. The `service.name` of each trace is kept as the custom attribute `service.name`.
+- A key with `signals:read` sees the signals of its own app, whatever `app_id` the request asks for.
+- A key works only while the user it belongs to is active. After that user is deactivated or suspended, or the key is revoked, requests get 401 at once. A gRPC stream that is already open ends at the first signal more than 30 seconds after the last check of the key. If the user is reactivated, keys that were not revoked work again. A change of role does not end keys.
+- The first key of an app belongs to the admin who created the app. To take a key over, rotate it. `GET /api/v1/apps/{id}/key` lists the keys of an app; those with `active: false` do not work because their owner is gone or not active. The new key belongs to whoever rotates it, and only the old one stops working.
+- New apps have IDs of 2 to 63 characters: `a-z`, `0-9` and hyphens, but no hyphen at the start. Apps with other IDs from before this rule go on working.
+
+| Status | gRPC | Meaning | What a sender should do |
+|--------|------|---------|-------------------------|
+| 207 | | Part of a batch was accepted; `errors` has the index and the reason for the others | Send again only those with `queue full`, and fix the rest |
+| 400 | | The request, or every signal of the batch, is not valid | Fix the signals |
+| 401 | `Unauthenticated` | No key, or one that does not work | Stop, and get a new key |
+| 403 | `PermissionDenied` | The key lacks the scope, or a signal names another app | Stop, and fix the setup |
+| 413 | `ResourceExhausted` | Over 4 MB or 10,000 signals for `/v1/signals`, or 10 MB for OTLP and gRPC | Send less at once |
+| 429 | `ResourceExhausted` | Too many signals. Over HTTP nothing was accepted | Send all of it again later |
+| 503 | `Unavailable` | Argus cannot reach its database to check the key | Try again later |
+
+---
+
+## Metrics
+
+Prometheus metrics are at `/metrics` and `/metrics/ingest` on an address of their own, `server.metrics.addr`, and not on the port of the API. They need no login. By default only programs on the same machine can read them. To let Prometheus in from elsewhere, for example in a container, set an address such as `0.0.0.0:9091` and make sure that only Prometheus can reach the port. The same setting applies to `argus ingest`, whose default is `127.0.0.1:9092`.
+
+The server does not start if the address is invalid or in use.
 
 ---
 
@@ -311,15 +353,6 @@ storage:
   clickhouse:
     max_open_conns: 20
     max_idle_conns: 10
-```
-
-### Redis TTL tuning
-
-Shorten TTLs to reduce Redis memory usage on high-cardinality trace workloads:
-
-```yaml
-ingest:
-  auth_cache_ttl: "2m"   # More frequent auth validation, less cache memory
 ```
 
 ---

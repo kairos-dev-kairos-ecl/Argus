@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"strings"
 
 	"github.com/argusxdr/argus/internal/httpx"
 )
@@ -32,19 +31,9 @@ func GenerateCSRFToken() (string, error) {
 //   - Read csrf_token cookie and X-CSRF-Token header
 //   - If either is missing or they don't match (constant-time compare), return 403
 //   - Otherwise, call next handler
-//
-// Excluded paths are checked against the request URL path and bypass CSRF checks.
-func CSRFMiddleware(excludedPaths []string, cookies httpx.CookiePolicy) func(http.Handler) http.Handler {
+func CSRFMiddleware(cookies httpx.CookiePolicy) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Check if path is excluded from CSRF protection
-			for _, excludedPath := range excludedPaths {
-				if strings.HasPrefix(r.URL.Path, excludedPath) {
-					next.ServeHTTP(w, r)
-					return
-				}
-			}
-
 			// Safe methods (GET, HEAD, OPTIONS) — generate token if needed
 			switch r.Method {
 			case http.MethodGet, http.MethodHead, http.MethodOptions:

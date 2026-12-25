@@ -52,6 +52,8 @@ const (
 	// Server error codes, from ClickHouse's ErrorCodes.cpp
 	codeTooManyRows          = 158
 	codeTimeoutExceeded      = 159
+	codeSocketTimeout        = 209
+	codeNetworkError         = 210
 	codeTooManyQueries       = 202
 	codeMemoryLimitExceeded  = 241
 	codeThrowIf              = 395
@@ -233,6 +235,8 @@ func classifyQueryError(ctx context.Context, id string, err error) error {
 	var netErr net.Error
 	var opErr *net.OpError
 	ended := false // or never started
+	deadline, hasDeadline := ctx.Deadline()
+	ctxErr := ctx.Err() // once: the timer can run at any moment
 	switch {
 	case errors.As(err, &exception):
 		// Only the code: the text can quote megabytes of the user's data
@@ -251,11 +255,12 @@ func classifyQueryError(ctx context.Context, id string, err error) error {
 		}
 	case errors.Is(err, errQueryWireBytes):
 		kind = ErrQueryTooLarge
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(ctxErr, context.DeadlineExceeded), ctxErr == nil && hasDeadline && !time.Now().Before(deadline):
+		// The connection has the same deadline, and its timer can be first
 		kind = ErrQueryTimeout
 	case errors.As(err, &opErr) && opErr.Op == "dial", errors.Is(err, clickhouse.ErrAcquireConnTimeout):
 		kind, ended = ErrQueryUnavailable, true
-	case ctx.Err() != nil, errors.As(err, &netErr), errors.Is(err, io.EOF):
+	case ctxErr != nil, errors.As(err, &netErr), errors.Is(err, io.EOF):
 		kind = ErrQueryUnavailable
 	}
 	err = fmt.Errorf("%w: %w", kind, err)

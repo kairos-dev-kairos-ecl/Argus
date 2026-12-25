@@ -2,21 +2,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/argusxdr/argus/gen/go/argus/v1"
+	"github.com/argusxdr/argus/internal/auth"
 	"github.com/argusxdr/argus/internal/ingest"
 	"github.com/argusxdr/argus/internal/metrics"
+	httpserver "github.com/argusxdr/argus/internal/server"
 	"github.com/argusxdr/argus/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
@@ -89,6 +92,10 @@ func runIngest(cmd *cobra.Command, args []string) error {
 	defer log.Sync()
 
 	log.Info("starting Argus ingest subsystem")
+	metricsAddr, err := ingestMetricsAddr()
+	if err != nil {
+		return err
+	}
 
 	// Connect to PostgreSQL
 	pgDSN := viper.GetString("database.postgres.dsn")
@@ -103,7 +110,7 @@ func runIngest(cmd *cobra.Command, args []string) error {
 	// Connect to ClickHouse
 	chDSN := viper.GetString("database.clickhouse.dsn")
 	log.Info("connecting to ClickHouse", zap.String("dsn", maskDSN(chDSN)))
-	ch, err := storage.NewClickHouse(ctx, chDSN)
+	ch, err := storage.NewClickHouse(ctx, chDSN, log)
 	if err != nil {
 		return fmt.Errorf("failed to connect to clickhouse: %w", err)
 	}
@@ -133,9 +140,7 @@ func runIngest(cmd *cobra.Command, args []string) error {
 	go storage.DrainWorker(ctx, queue, batchWriter, log)
 	log.Info("drain worker started")
 
-	// Create auth validator
-	authValidator := ingest.NewAuthValidator(pg, log)
-	log.Info("auth validator created")
+	keys := auth.NewPgAPIKeyStore(pg.Pool)
 
 	// Create gRPC receiver
 	grpcReceiver := ingest.NewGRPCReceiver(queue, ingestMetrics, log)
@@ -145,7 +150,7 @@ func runIngest(cmd *cobra.Command, args []string) error {
 	grpcServer := grpc.NewServer(
 		grpc.MaxRecvMsgSize(10*1024*1024),
 		grpc.MaxSendMsgSize(10*1024*1024),
-		grpc.StreamInterceptor(authValidator.GRPCStreamInterceptor()),
+		grpc.StreamInterceptor(ingest.GRPCKeyInterceptor(keys, log)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			MaxConnectionIdle: 15 * time.Minute,
 			Time:              5 * time.Minute,
@@ -166,43 +171,36 @@ func runIngest(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	// Create and start HTTP server (receivers and metrics only, NO query API)
+	// Create and start HTTP server (receivers only, NO query API)
 	httpAddr := viper.GetString("server.http.addr")
-	httpRouter := chi.NewRouter()
-
-	// Create broadcaster for WebSocket signal streaming
-	broadcaster := ingest.NewSignalBroadcaster()
-	go broadcaster.Run(ctx)
-
-	// Create HTTP receiver (requires auth)
-	httpReceiver := ingest.NewHTTPReceiver(queue, authValidator, ingestMetrics, broadcaster, log)
-	httpReceiver.RegisterRoutes(httpRouter)
-
-	// Create OTLP receiver (no auth required for OTLP)
-	otlpReceiver := ingest.NewOTLPReceiver(queue, ingestMetrics, log)
-	otlpReceiver.RegisterRoutes(httpRouter)
-
-	// Register WebSocket signal streaming handler
-	wsHandler := ingest.NewWebSocketHandler(broadcaster, log)
-	wsHandler.RegisterRoutes(httpRouter)
-
-	// Prometheus metrics endpoint
-	httpRouter.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
-
-	// Health check endpoint
-	httpRouter.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, `{"status":"ok"}`)
-	})
+	handler := newIngestHandler(keys, ingest.NewHTTPReceiver(queue, ingestMetrics, nil, log), // no live stream here
+		ingest.NewOTLPReceiver(queue, ingestMetrics, log))
 
 	httpServer := &http.Server{
 		Addr:         httpAddr,
-		Handler:      httpRouter,
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 5 * time.Second,
+		Handler:      handler,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 30 * time.Second, // longer than Postgres may take, or the 503 would not arrive
 		IdleTimeout:  120 * time.Second,
 	}
+
+	// Metrics need no key, so they have a listener that is local by default
+	metricsLn, err := net.Listen("tcp", metricsAddr)
+	if err != nil {
+		return fmt.Errorf("server.metrics.addr: %w", err)
+	}
+	metricsServer := &http.Server{
+		Handler:      httpserver.NewMetricsHandler(reg, reg),
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+	log.Info("metrics listening", zap.String("addr", metricsLn.Addr().String()))
+	go func() {
+		if err := metricsServer.Serve(metricsLn); err != nil && err != http.ErrServerClosed {
+			log.Error("metrics server error", zap.Error(err))
+		}
+	}()
 
 	log.Info("HTTP server listening", zap.String("addr", httpAddr))
 
@@ -225,10 +223,51 @@ func runIngest(cmd *cobra.Command, args []string) error {
 
 	// Graceful shutdown sequence
 	httpServer.Shutdown(shutdownCtx)
+	metricsServer.Shutdown(shutdownCtx)
+	time.AfterFunc(3*time.Second, grpcServer.Stop) // a stream can stay open for days
 	grpcServer.GracefulStop()
-	batchWriter.Close()
-	queue.Close()
+	closeIngest(queue, batchWriter, log)
 
 	log.Info("ingest subsystem stopped")
 	return nil
+}
+
+// closeIngest stores what was accepted, after the receivers have stopped, and logs what
+// is lost.
+func closeIngest(queue *ingest.Queue, writer *storage.BatchWriter, log *zap.Logger) {
+	for end := time.Now().Add(time.Second); queue.Depth() > 0 && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = writer.Close() // it logs what it loses
+	if n := queue.Depth(); n > 0 {
+		log.Error("signals lost, they were still in the queue", zap.Int("signals", n))
+	}
+}
+
+// newIngestHandler returns the HTTP routes of argus ingest. Everything but the
+// health check needs an API key that may send signals.
+func newIngestHandler(keys auth.ApiKeyStore, signals *ingest.HTTPReceiver, otlp *ingest.OTLPReceiver) *chi.Mux {
+	r := chi.NewRouter()
+	r.Group(func(r chi.Router) {
+		r.Use(auth.APIKeyMiddleware(keys, auth.ScopeSignalsWrite))
+		r.Post("/v1/signals", signals.HandlePostSignals)
+		r.Post("/v1/traces", otlp.HandleTraces)
+		r.Post("/v1/metrics", otlp.HandleMetrics)
+	})
+	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	return r
+}
+
+// ingestMetricsAddr returns the checked setting server.metrics.addr. Its default
+// here is another than that of argus api, so that both can run on one machine.
+func ingestMetricsAddr() (string, error) {
+	viper.SetDefault("server.metrics.addr", "127.0.0.1:9092")
+	addr := strings.TrimSpace(viper.GetString("server.metrics.addr"))
+	if _, port, err := net.SplitHostPort(addr); err != nil || port == "" {
+		return "", errors.New("server.metrics.addr must be a host and a port, such as 127.0.0.1:9092")
+	}
+	return addr, nil
 }
