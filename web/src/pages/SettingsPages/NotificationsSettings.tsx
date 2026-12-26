@@ -36,10 +36,10 @@ export const NotificationsSettings: React.FC = () => {
     try {
       await apiClient.post(`/settings/notifications/test/${service}`, config)
       setTestResult({ success: true, message: `${service} notification sent successfully` })
-    } catch (error: any) {
+    } catch (error) {
       setTestResult({
         success: false,
-        message: error.message || `Failed to send ${service} notification`,
+        message: (error instanceof Error && error.message) || `Failed to send ${service} notification`,
       })
     } finally {
       setTestingService(null)

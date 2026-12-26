@@ -19,5 +19,12 @@ export default defineConfig([
       ecmaVersion: 2020,
       globals: globals.browser,
     },
+    rules: {
+      // Advice for speed, not about faults. Most of it is about pages that load their
+      // data when they open.
+      'react-hooks/set-state-in-effect': 'off',
+      // Only matters to the React Compiler, which is not in use
+      'react-hooks/incompatible-library': 'off',
+    },
   },
 ])

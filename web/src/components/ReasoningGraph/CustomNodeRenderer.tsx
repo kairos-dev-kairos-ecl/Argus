@@ -1,5 +1,6 @@
 import React from 'react'
-import { Handle, Position } from 'reactflow'
+import { Handle, Position, type Node } from 'reactflow'
+import type { Span } from '../../types'
 import { colors } from '../../lib/design-tokens'
 
 interface CustomNodeProps {
@@ -282,8 +283,8 @@ export const DetectionHitNode: React.FC<CustomNodeProps> = ({ data, selected }) 
  * Node Detail Panel: shows metadata for selected node
  */
 interface NodeDetailPanelProps {
-  node: any
-  span: any
+  node: Node<CustomNodeProps['data']>
+  span: Span | null
   onClose: () => void
 }
 

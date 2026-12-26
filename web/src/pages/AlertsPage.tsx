@@ -26,7 +26,7 @@ export const AlertsPage: React.FC = () => {
   const { data: alerts = [], isLoading } = useQuery({
     queryKey: ['alerts', ruleFilter, severityFilter, statusFilter],
     queryFn: async () => {
-      const params: any = {}
+      const params: Record<string, string> = {}
       if (ruleFilter !== 'all') params.rule_name = ruleFilter
       if (severityFilter !== 'all') params.severity = severityFilter
       if (statusFilter !== 'all') params.status = statusFilter
@@ -89,7 +89,7 @@ export const AlertsPage: React.FC = () => {
           className="px-3 py-2 bg-muted-background border border-border rounded text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-primary"
         >
           <option value="all">All Rules</option>
-          {rules.map((rule: any) => (
+          {rules.map((rule: { id: string; name: string }) => (
             <option key={rule.id} value={rule.name}>
               {rule.name}
             </option>

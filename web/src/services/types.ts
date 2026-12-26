@@ -27,9 +27,7 @@ export interface SignalsRequest {
   limit?: number
 }
 
-export interface LayerStatusRequest {
-  // No parameters
-}
+export type LayerStatusRequest = Record<string, never>
 
 export interface TraceRequest {
   traceId: string
@@ -106,7 +104,7 @@ export interface TraceResponse {
  * Query execution results with execution metadata.
  */
 export interface QueryResponse {
-  rows: Record<string, any>[]
+  rows: Record<string, unknown>[]
   cursor?: string
   /** Number of rows in this response, not of all that the query has */
   total: number
@@ -161,7 +159,7 @@ export function isSignalsResponse(data: unknown): data is SignalsResponse {
     typeof data === 'object' &&
     data !== null &&
     'signals' in data &&
-    Array.isArray((data as any).signals)
+    Array.isArray(data.signals)
   )
 }
 
@@ -170,7 +168,7 @@ export function isLayerStatusResponse(data: unknown): data is LayerStatusRespons
     typeof data === 'object' &&
     data !== null &&
     'layers' in data &&
-    Array.isArray((data as any).layers)
+    Array.isArray(data.layers)
   )
 }
 
@@ -180,7 +178,7 @@ export function isTraceResponse(data: unknown): data is TraceResponse {
     data !== null &&
     'trace_id' in data &&
     'spans' in data &&
-    Array.isArray((data as any).spans)
+    Array.isArray(data.spans)
   )
 }
 
@@ -189,7 +187,7 @@ export function isQueryResponse(data: unknown): data is QueryResponse {
     typeof data === 'object' &&
     data !== null &&
     'rows' in data &&
-    Array.isArray((data as any).rows) &&
+    Array.isArray(data.rows) &&
     'execution_time_ms' in data
   )
 }
@@ -199,7 +197,7 @@ export function isAlertsResponse(data: unknown): data is AlertsResponse {
     typeof data === 'object' &&
     data !== null &&
     'alerts' in data &&
-    Array.isArray((data as any).alerts) &&
+    Array.isArray(data.alerts) &&
     'total' in data
   )
 }

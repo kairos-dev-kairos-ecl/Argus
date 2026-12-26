@@ -91,7 +91,7 @@ export const GeneralSettings: React.FC = () => {
           </label>
           <select
             value={config.theme}
-            onChange={e => setConfig({ ...config, theme: e.target.value as any })}
+            onChange={e => setConfig({ ...config, theme: e.target.value as GeneralConfig['theme'] })}
             className="w-full px-3 py-2 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
           >
             <option value="dark">Dark</option>

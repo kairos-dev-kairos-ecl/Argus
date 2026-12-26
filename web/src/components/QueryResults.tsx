@@ -61,7 +61,7 @@ export const QueryResults: React.FC<QueryResultsProps> = ({ result, loading }) =
     document.body.removeChild(link)
   }
 
-  const handleCopyJSON = (row: Record<string, any>) => {
+  const handleCopyJSON = (row: Record<string, unknown>) => {
     const json = JSON.stringify(row, null, 2)
     navigator.clipboard.writeText(json).catch((err) => {
       console.error('Failed to copy:', err)

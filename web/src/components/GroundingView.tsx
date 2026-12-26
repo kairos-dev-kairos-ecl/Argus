@@ -40,14 +40,13 @@ function findGroundedSegments(output: string, chunk: string): string[] {
  */
 function highlightGroundedText(output: string, chunks: GroundingChunk[]): React.ReactNode[] {
   const elements: React.ReactNode[] = []
-  let lastIndex = 0
   const groundedRanges: Array<{ start: number; end: number; chunkId: string }> = []
 
   // Build list of grounded ranges
   chunks.forEach((chunk) => {
     const segments = findGroundedSegments(output, chunk.text)
     segments.forEach((segment) => {
-      const index = output.toLowerCase().indexOf(segment.toLowerCase(), lastIndex)
+      const index = output.toLowerCase().indexOf(segment.toLowerCase())
       if (index !== -1) {
         groundedRanges.push({
           start: index,
@@ -150,7 +149,7 @@ export const GroundingView: React.FC<GroundingViewProps> = ({ chunks, output }) 
   const ungroundedCount = useMemo(() => {
     const allSegments = groundedElements.filter((el) => {
       if (typeof el !== 'string' && React.isValidElement(el)) {
-        const span = el as React.ReactElement<any>
+        const span = el as React.ReactElement<{ style?: React.CSSProperties }>
         return span.props?.style?.backgroundColor === colors.status.warning
       }
       return false

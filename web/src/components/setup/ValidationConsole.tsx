@@ -17,7 +17,6 @@ const SEQUENCE = [
 export function ValidationConsole({ onComplete }: ValidationConsoleProps) {
   const [lines, setLines] = useState<string[]>([])
   const [activeLine, setActiveLine] = useState<string>('')
-  const [_activeIdx, setActiveIdx] = useState(0)
   const [done, setDone] = useState(false)
   const cancelRef = useRef<(() => void) | null>(null)
 
@@ -40,7 +39,6 @@ export function ValidationConsole({ onComplete }: ValidationConsoleProps) {
       setTimeout(() => {
         setLines((prev) => [...prev, target])
         setActiveLine('')
-        setActiveIdx((i) => i + 1)
         idx++
         setTimeout(runNext, 200)
       }, 900) // slightly after scramble duration

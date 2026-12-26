@@ -151,7 +151,7 @@ export function TracePage() {
         const ids: string[] = []
         const seen = new Set<string>()
         for (const sig of (res.signals ?? [])) {
-          const tid = (sig as any).trace_id as string | undefined
+          const tid = sig.trace_id
           if (tid && !seen.has(tid)) {
             seen.add(tid)
             ids.push(tid)

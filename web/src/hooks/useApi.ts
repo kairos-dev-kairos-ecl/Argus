@@ -83,6 +83,8 @@ export function useApi<T>(
 
   useEffect(() => {
     refetch()
+    // The caller says when, since fn is often a new function in each render
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps)
 
   return { ...state, refetch }

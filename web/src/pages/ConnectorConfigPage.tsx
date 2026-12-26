@@ -7,7 +7,7 @@ type ConnectorMode = 'sdk-direct' | 'api-proxy' | 'local-model'
 interface ConnectorConfig {
   app_id: string
   mode: ConnectorMode
-  sdk_direct?: Record<string, any>
+  sdk_direct?: Record<string, unknown>
   api_proxy?: {
     upstream_url: string
     auth_passthrough: boolean
@@ -61,10 +61,10 @@ export const ConnectorConfigPage: React.FC = () => {
         mode === 'api-proxy' ? '/connectors/test-proxy' : '/connectors/test-local-model'
       const res = await apiClient.post(endpoint, config)
       setTestResult({ success: true, message: res.data.message })
-    } catch (error: any) {
+    } catch (error) {
       setTestResult({
         success: false,
-        message: error.message || 'Connection test failed',
+        message: (error instanceof Error && error.message) || 'Connection test failed',
       })
     }
   }
@@ -79,10 +79,10 @@ export const ConnectorConfigPage: React.FC = () => {
         params: { server_url: config.local_model.server_url },
       })
       setModels(res.data.models || [])
-    } catch (error: any) {
+    } catch (error) {
       setTestResult({
         success: false,
-        message: error.message || 'Failed to discover models',
+        message: (error instanceof Error && error.message) || 'Failed to discover models',
       })
     }
   }
@@ -92,10 +92,10 @@ export const ConnectorConfigPage: React.FC = () => {
     try {
       await apiClient.post(`/apps/${appId}/connector-config`, config)
       setTestResult({ success: true, message: 'Configuration saved successfully' })
-    } catch (error: any) {
+    } catch (error) {
       setTestResult({
         success: false,
-        message: error.message || 'Failed to save configuration',
+        message: (error instanceof Error && error.message) || 'Failed to save configuration',
       })
     } finally {
       setIsSaving(false)
@@ -236,7 +236,10 @@ export const ConnectorConfigPage: React.FC = () => {
                 onChange={e =>
                   setConfig({
                     ...config,
-                    api_proxy: { ...config.api_proxy!, signal_depth: e.target.value as any },
+                    api_proxy: {
+                        ...config.api_proxy!,
+                        signal_depth: e.target.value as NonNullable<ConnectorConfig['api_proxy']>['signal_depth'],
+                      },
                   })
                 }
                 className="w-full px-3 py-2 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
@@ -336,7 +339,10 @@ export const ConnectorConfigPage: React.FC = () => {
                 onChange={e =>
                   setConfig({
                     ...config,
-                    local_model: { ...config.local_model!, signal_depth: e.target.value as any },
+                    local_model: {
+                        ...config.local_model!,
+                        signal_depth: e.target.value as NonNullable<ConnectorConfig['local_model']>['signal_depth'],
+                      },
                   })
                 }
                 className="w-full px-3 py-2 bg-background border border-border rounded text-foreground focus:outline-none focus:ring-2 focus:ring-primary"

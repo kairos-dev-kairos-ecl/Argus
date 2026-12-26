@@ -143,10 +143,10 @@ export function ConfigPage() {
 
         {/* Tabs */}
         <div className="flex gap-4 mb-6 border-b border-border">
-          {['rules', 'routing', 'retention', 'notifications'].map((t) => (
+          {(['rules', 'routing', 'retention', 'notifications'] as const).map((t) => (
             <button
               key={t}
-              onClick={() => setTab(t as any)}
+              onClick={() => setTab(t)}
               className={`px-4 py-2 border-b-2 transition-colors capitalize h-10 ${
                 tab === t
                   ? 'border-primary text-foreground font-medium'

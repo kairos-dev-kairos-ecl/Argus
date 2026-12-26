@@ -53,7 +53,7 @@ export const CommandPalette: React.FC = () => {
     if (stored) {
       try {
         setRecent(JSON.parse(stored))
-      } catch (e) {
+      } catch {
         // Ignore parse errors
       }
     }

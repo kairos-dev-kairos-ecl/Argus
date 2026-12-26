@@ -44,6 +44,13 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ sql, onChange, onExecu
     loadSchema()
   }, [])
 
+  // What the editor uses, which is newer than what it was made with. Making it again
+  // for each change would take the cursor away from somebody who types.
+  const latest = useRef({ schema, onChange, onExecute })
+  useEffect(() => {
+    latest.current = { schema, onChange, onExecute }
+  })
+
   // Initialize CodeMirror editor
   useEffect(() => {
     if (!editorRef.current) return
@@ -54,7 +61,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ sql, onChange, onExecu
         return null
       }
 
-      const completions = Object.entries(schema).map(([name, type]) => ({
+      const completions = Object.entries(latest.current.schema).map(([name, type]) => ({
         label: name,
         type: 'variable' as const,
         info: type,
@@ -72,14 +79,13 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ sql, onChange, onExecu
         key: 'Ctrl-Enter',
         mac: 'Cmd-Enter',
         run: () => {
-          onExecute()
+          latest.current.onExecute()
           return true
         }
       }
     ])
 
     const state = EditorState.create({
-      doc: sql,
       extensions: [
         lineNumbers(),
         sqlLanguage(),
@@ -90,7 +96,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ sql, onChange, onExecu
         executeKeymap,
         EditorView.updateListener.of(update => {
           if (update.docChanged) {
-            onChange(update.state.doc.toString())
+            latest.current.onChange(update.state.doc.toString())
           }
         })
       ]
@@ -106,9 +112,9 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ sql, onChange, onExecu
     return () => {
       editorView.destroy()
     }
-  }, [schema, onChange, onExecute])
+  }, [])
 
-  // Update editor when sql prop changes externally
+  // Update editor when sql prop changes externally, and fill in the first one
   useEffect(() => {
     if (viewRef.current && sql !== viewRef.current.state.doc.toString()) {
       viewRef.current.dispatch({

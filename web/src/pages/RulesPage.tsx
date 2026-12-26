@@ -202,10 +202,10 @@ const RuleEditorModal: React.FC<{
         valid: res.data.valid,
         errors: res.data.errors || [],
       })
-    } catch (error: any) {
+    } catch (error) {
       setValidationResult({
         valid: false,
-        errors: [error.message || 'Validation failed'],
+        errors: [(error instanceof Error && error.message) || 'Validation failed'],
       })
     }
   }
@@ -344,14 +344,10 @@ const RuleTestModal: React.FC<{ rule: Rule; onClose: () => void }> = ({
   rule,
   onClose,
 }) => {
-  const [testResult, setTestResult] = useState<{ matches: number; sample_signals: any[] } | null>(null)
+  const [testResult, setTestResult] = useState<{ matches: number; sample_signals: unknown[] } | null>(null)
   const [isTesting, setIsTesting] = useState(false)
 
-  React.useEffect(() => {
-    handleDryRun()
-  }, [])
-
-  const handleDryRun = async () => {
+  const handleDryRun = React.useCallback(async () => {
     setIsTesting(true)
     try {
       const res = await apiClient.post(`/rules/${rule.id}/dry-run`, {
@@ -363,7 +359,9 @@ const RuleTestModal: React.FC<{ rule: Rule; onClose: () => void }> = ({
     } finally {
       setIsTesting(false)
     }
-  }
+  }, [rule.id])
+
+  React.useEffect(() => { handleDryRun() }, [handleDryRun])
 
   return (
     <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">

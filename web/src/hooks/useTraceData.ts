@@ -78,7 +78,7 @@ export function useTraceData(traceId: string) {
           err instanceof Error
             ? err.message
             : typeof err === 'object' && err !== null && 'message' in err
-              ? String((err as any).message)
+              ? String(err.message)
               : 'Failed to load trace'
 
         // Check for specific error types

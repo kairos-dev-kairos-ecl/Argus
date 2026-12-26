@@ -422,6 +422,19 @@ test('gives each role what it may use', async ({ browser }) => {
   await viewer.close()
 })
 
+test('keeps the cursor while somebody types a query', async () => {
+  await page.goto('/query')
+  const editor = page.locator('.cm-content')
+  await editor.click()
+  await page.keyboard.press('ControlOrMeta+a')
+  await page.keyboard.type('SELECT 42 AS answer', { delay: 20 })
+  await expect(editor).toHaveText('SELECT 42 AS answer')
+  await expect(editor).toBeFocused()
+  await page.keyboard.press('ControlOrMeta+Enter') // with the query as it is now
+  await expect(page.getByText('answer', { exact: false }).nth(1)).toBeVisible()
+  await shoot('query-typed')
+})
+
 test('changes the password and ends the other sessions', async () => {
   await page.goto('/profile')
   await page.getByRole('button', { name: 'Sessions' }).click()

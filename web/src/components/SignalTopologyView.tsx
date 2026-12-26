@@ -74,6 +74,12 @@ const APP_COLORS = ['#8ff5ff', '#d575ff', '#ff51fa', '#FFB300', '#10B981', '#F97
 interface TsPoint  { t: string; v: number }
 interface KpiData  { signalsHr: number; apps: number; avgLatency: number; busyLayer: string; trend: number }
 
+interface SankeyOption { series?: object[]; [other: string]: unknown }
+interface SankeyNode { name: string; depth: number; itemStyle: object; label: object }
+interface SankeyLink { source: string; target: string; value: number }
+interface SankeyTip  { name: string; value?: number; data?: Partial<SankeyLink> }
+interface AxisTip    { name: string; value: number }
+
 // Response from GET /api/v1/overview
 interface Overview {
   app_layers:    { app_id: string; layer: number; cnt: number }[]  // last 24 h
@@ -86,7 +92,7 @@ interface Overview {
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 interface TopologyData {
-  sankeyOption: object
+  sankeyOption: SankeyOption
   eps:          TsPoint[]
   latency:      TsPoint[]
   throughput:   TsPoint[]
@@ -97,7 +103,7 @@ interface TopologyData {
 }
 
 function useTopologyData(): TopologyData {
-  const [sankeyOption, setSankeyOption] = useState<object>({})
+  const [sankeyOption, setSankeyOption] = useState<SankeyOption>({})
   const [eps,       setEps]      = useState<TsPoint[]>([])
   const [latency,   setLatency]  = useState<TsPoint[]>([])
   const [throughput, setThru]    = useState<TsPoint[]>([])
@@ -151,7 +157,7 @@ function useTopologyData(): TopologyData {
       const appColorMap = new Map(appList.map((a, i) => [a, APP_COLORS[i % APP_COLORS.length]]))
 
       // Nodes
-      const nodes: any[] = []
+      const nodes: SankeyNode[] = []
 
       // App nodes (depth 0)
       appList.forEach(app => {
@@ -184,7 +190,7 @@ function useTopologyData(): TopologyData {
       })
 
       // Links
-      const links: any[] = []
+      const links: SankeyLink[] = []
 
       // App → first layer in pipeline (entry point)
       appList.forEach(app => {
@@ -220,7 +226,7 @@ function useTopologyData(): TopologyData {
           borderColor: C.cyan,
           borderWidth: 1,
           textStyle: { color: C.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-          formatter: (p: any) => {
+          formatter: (p: SankeyTip) => {
             if (p.data?.source) {
               return `<b>${escapeHtml(p.data.source)}</b> → <b>${escapeHtml(p.data.target)}</b><br/>`
                 + `<span style="color:${C.cyan}">${escapeHtml(Number(p.data.value).toLocaleString())}</span> signals`
@@ -319,7 +325,7 @@ function areaOption(data: TsPoint[], line: string, unit = '') {
       borderColor: line,
       borderWidth: 1,
       textStyle: { color: C.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-      formatter: (p: any[]) => `<b>${escapeHtml(p[0].name)}</b><br/><span style="color:${line}">${escapeHtml(p[0].value)}${unit}</span>`,
+      formatter: (p: AxisTip[]) => `<b>${escapeHtml(p[0].name)}</b><br/><span style="color:${line}">${escapeHtml(p[0].value)}${unit}</span>`,
     },
     xAxis: {
       type: 'category',
@@ -395,7 +401,7 @@ export const SignalTopologyView: React.FC = () => {
   const trendTxt  = kpis.trend >= 0 ? `+${kpis.trend}%` : `${kpis.trend}%`
   const trendColor = kpis.trend >= 0 ? C.cyan : C.red
 
-  const hasSankey = !loading && (sankeyOption as any)?.series?.length > 0
+  const hasSankey = !loading && (sankeyOption.series?.length ?? 0) > 0
 
   return (
     <div style={{ background: C.bg, fontFamily: 'Inter, sans-serif', minHeight: '100%' }} className="p-6 flex flex-col gap-6">

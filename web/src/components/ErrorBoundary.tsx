@@ -1,4 +1,4 @@
-import React, { type ReactNode, useState } from 'react'
+import React, { type ReactNode } from 'react'
 
 interface ErrorBoundaryProps {
   children: ReactNode
@@ -55,20 +55,5 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     }
 
     return this.props.children
-  }
-}
-
-/**
- * useErrorBoundary Hook
- * For functional components that need error boundary behavior
- */
-export function useErrorBoundary() {
-  const [error, setError] = useState<Error | null>(null)
-
-  if (error) throw error
-
-  return {
-    showError: (err: Error) => setError(err),
-    clearError: () => setError(null),
   }
 }
