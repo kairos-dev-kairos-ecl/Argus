@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+      # To try a release out: published as a pre-release, never as the latest
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
+    # A rehearsal: everything below runs, but only a tag publishes
+    branches:
+      - 'release-check/**'
 
 permissions:
   contents: read
@@ -207,7 +212,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ github.ref_type == 'tag' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -251,12 +256,12 @@ jobs:
 
           **Linux / macOS:**
           ```bash
-          curl -fsSL https://raw.githubusercontent.com/kairos-dev-kairos-ecl/Argus/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/kairos-dev-kairos-ecl/Argus/@TAG@/install.sh | ARGUS_VERSION=@TAG@ sh
           ```
 
           **Windows (PowerShell):**
           ```powershell
-          irm https://raw.githubusercontent.com/kairos-dev-kairos-ecl/Argus/main/install.ps1 | iex
+          $env:ARGUS_VERSION = '@TAG@'; irm https://raw.githubusercontent.com/kairos-dev-kairos-ecl/Argus/@TAG@/install.ps1 | iex
           ```
 
           Both need Docker Engine 28 or later. They start Argus with its databases, and show how to create the first admin.
@@ -276,13 +281,16 @@ jobs:
           ---
 
           NOTES
+          sed -i "s|@TAG@|$TAG|g" release_notes_header.md
+          cat release_notes_header.md
 
       - name: Create GitHub Release
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: release/*
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body_path: release_notes_header.md
         env:
