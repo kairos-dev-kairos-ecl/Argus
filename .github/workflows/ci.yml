@@ -169,12 +169,18 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      # The Python of the runner changes over time, and not every package is there for
+      # the newest
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
       - name: SDKs against a real server
         env:
           ARGUS_TEST_POSTGRES_DSN: postgres://argus:argus-test@127.0.0.1:5432/argus?sslmode=disable
           ARGUS_TEST_CLICKHOUSE_DSN: clickhouse://argus:argus-test@127.0.0.1:9000/default
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
+          python -m venv "$RUNNER_TEMP/venv"
           . "$RUNNER_TEMP/venv/bin/activate"
           pip install pytest==9.2.0 pytest-asyncio==1.5.0 protobuf==7.37.1 httpx==0.29.0 'psycopg[binary]==3.2.9' clickhouse-driver==0.2.9
           python sdk/tests/with_server.py python -m pytest sdk/tests/test_server.py
