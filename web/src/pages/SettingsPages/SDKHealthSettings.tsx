@@ -1,5 +1,5 @@
 import React from 'react'
-import axios from 'axios'
+import { apiClient } from '../../lib/axios-client'
 import { useQuery } from '@tanstack/react-query'
 
 interface SDKAppHealth {
@@ -21,7 +21,7 @@ export const SDKHealthSettings: React.FC = () => {
   const { data: apps = [], isLoading } = useQuery({
     queryKey: ['sdk-health'],
     queryFn: async () => {
-      const res = await axios.get('/api/v1/settings/sdk-health')
+      const res = await apiClient.get('/settings/sdk-health')
       return res.data.apps || []
     },
     staleTime: 60000,
@@ -43,7 +43,7 @@ export const SDKHealthSettings: React.FC = () => {
   const handleRotateKey = async (appId: string) => {
     if (!window.confirm('Rotate API key? Current key will be invalidated.')) return
     try {
-      await axios.post(`/api/v1/apps/${appId}/rotate-key`)
+      await apiClient.post(`/apps/${appId}/rotate-key`)
       // Refetch apps
       window.location.reload()
     } catch (error) {

@@ -4,6 +4,8 @@ import { useAuthStore } from '../stores/auth';
 import { fetchCsrfToken } from '../services/csrf';
 import { scrambleText } from '../lib/text-scramble';
 import { checkSetupStatus } from '../services/iam-service';
+import { ApiError } from '../services/types';
+import { Button, ErrorMessage, Field } from '../components/form';
 import backdropUrl from '../assets/backdrop.png';
 
 /**
@@ -17,10 +19,11 @@ import backdropUrl from '../assets/backdrop.png';
  */
 export function LoginPage() {
   const navigate = useNavigate();
-  const { login, completeMfa, mfaPending, loading, error } = useAuthStore();
+  const { login, completeMfa, cancelMfa, mfaPending, loading, error } = useAuthStore();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
+  const [useBackup, setUseBackup] = useState(false);
   const [headline, setHeadline] = useState('ARGUS XDR');
   const [retryAfter, setRetryAfter] = useState<number | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
@@ -60,20 +63,35 @@ export function LoginPage() {
     return () => clearInterval(id);
   }, [retryAfter]);
 
-  const submitCreds = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const blocked = (retryAfter ?? 0) > 0;
+  const blockedText = `Rate limited: retry in ${retryAfter} s`;
+
+  /** The store has the message of each error, so only a wait is left to do here. */
+  const attempt = async (act: () => Promise<void>) => {
     try {
-      await login(email, password);
-      if (!useAuthStore.getState().mfaPending) navigate('/');
-    } catch (err: any) {
-      if (err?.status === 429) setRetryAfter(err?.details?.retry_after_seconds ?? 60);
+      await act();
+      if (useAuthStore.getState().is_authenticated) navigate('/');
+    } catch (err) {
+      const seconds = err instanceof ApiError && (err.details as { retry_after_seconds?: number } | null)?.retry_after_seconds;
+      if (seconds) setRetryAfter(seconds);
     }
   };
 
-  const submitMfa = async (e: React.FormEvent) => {
+  const submitCreds = (e: React.FormEvent) => {
     e.preventDefault();
-    await completeMfa(code);
-    navigate('/');
+    setCode('');
+    setUseBackup(false);
+    attempt(() => login(email, password));
+  };
+
+  const submitMfa = (e: React.FormEvent) => {
+    e.preventDefault();
+    attempt(() => completeMfa(useBackup ? code.trim().toUpperCase() : code));
+  };
+
+  const backToPassword = () => {
+    cancelMfa();
+    setPassword('');
   };
 
   const goToInvite = () => {
@@ -91,20 +109,6 @@ export function LoginPage() {
     boxSizing: 'border-box',
     outline: 'none',
     fontSize: '13px',
-  };
-
-  const btnPrimaryStyle: React.CSSProperties = {
-    marginTop: '12px',
-    background: 'transparent',
-    border: '1px solid var(--color-primary)',
-    color: 'var(--color-primary)',
-    padding: '10px 16px',
-    textTransform: 'uppercase',
-    letterSpacing: '0.05em',
-    fontFamily: 'var(--font-mono)',
-    cursor: 'pointer',
-    fontSize: '12px',
-    width: '100%',
   };
 
   return (
@@ -177,81 +181,35 @@ export function LoginPage() {
 
         {/* Credential form */}
         {!mfaPending ? (
-          <form onSubmit={submitCreds} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <label style={{ fontSize: '11px', textTransform: 'uppercase', color: 'var(--color-muted)', letterSpacing: '0.06em' }}>
-              EMAIL
-            </label>
-            <input
-              type="email"
-              value={email}
-              onChange={e => setEmail(e.target.value)}
-              required
-              autoComplete="email"
-              style={inputStyle}
-            />
-
-            <label style={{ fontSize: '11px', textTransform: 'uppercase', color: 'var(--color-muted)', letterSpacing: '0.06em', marginTop: '8px' }}>
-              PASSWORD
-            </label>
-            <input
-              type="password"
-              value={password}
-              onChange={e => setPassword(e.target.value)}
-              required
-              autoComplete="current-password"
-              style={inputStyle}
-            />
-
-            <button
-              type="submit"
-              disabled={loading || (retryAfter ?? 0) > 0}
-              style={{ ...btnPrimaryStyle, opacity: loading || (retryAfter ?? 0) > 0 ? 0.5 : 1 }}
-            >
-              {retryAfter && retryAfter > 0
-                ? `RATE LIMITED — RETRY IN ${retryAfter}S`
-                : 'AUTHENTICATE'}
-            </button>
+          <form onSubmit={submitCreds}>
+            <Field label="Email" type="email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email" />
+            <Field label="Password" type="password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete="current-password" />
+            <Button type="submit" disabled={loading || blocked} style={{ width: '100%' }}>
+              {blocked ? blockedText : 'Authenticate'}
+            </Button>
           </form>
         ) : (
-          /* MFA challenge form */
-          <form onSubmit={submitMfa} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <label style={{ fontSize: '11px', textTransform: 'uppercase', color: 'var(--color-muted)', letterSpacing: '0.06em' }}>
-              6-DIGIT AUTHENTICATOR CODE
-            </label>
-            <input
-              type="text"
-              inputMode="numeric"
-              pattern="[0-9]{6}"
-              maxLength={6}
-              value={code}
-              onChange={e => setCode(e.target.value.replace(/\D/g, ''))}
-              required
-              autoFocus
-              autoComplete="one-time-code"
-              style={{ ...inputStyle, fontSize: '20px', letterSpacing: '0.5em', textAlign: 'center' }}
-            />
-            <button
-              type="submit"
-              disabled={loading || code.length !== 6}
-              style={{ ...btnPrimaryStyle, opacity: loading || code.length !== 6 ? 0.5 : 1 }}
-            >
-              VERIFY
-            </button>
+          <form onSubmit={submitMfa}>
+            {useBackup ? (
+              <Field key="backup" label="Backup code" value={code} onChange={e => setCode(e.target.value)}
+                required autoFocus autoComplete="off" autoCapitalize="characters" spellCheck={false} />
+            ) : (
+              <Field key="totp" label="6-digit authenticator code" value={code} onChange={e => setCode(e.target.value.replace(/\D/g, ''))}
+                inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required autoFocus autoComplete="one-time-code" />
+            )}
+            <Button type="submit" disabled={loading || blocked || !code.trim()} style={{ width: '100%' }}>
+              {blocked ? blockedText : 'Verify'}
+            </Button>
+            <div className="form-row" style={{ marginTop: 16 }}>
+              <Button kind="plain" onClick={() => { setUseBackup(!useBackup); setCode(''); }}>
+                {useBackup ? 'Use the authenticator' : 'Use a backup code'}
+              </Button>
+              <Button kind="plain" onClick={backToPassword}>Back</Button>
+            </div>
           </form>
         )}
 
-        {/* Error display */}
-        {error && (
-          <div style={{
-            marginTop: '16px',
-            padding: '8px 12px',
-            border: '1px solid var(--color-alert)',
-            color: 'var(--color-alert)',
-            fontSize: '12px',
-          }}>
-            ERROR: {error}
-          </div>
-        )}
+        <div style={{ marginTop: 16 }}><ErrorMessage>{error}</ErrorMessage></div>
 
         {/* ── Navigation footer ── */}
         <div style={{
@@ -265,7 +223,7 @@ export function LoginPage() {
           {/* Invite code entry */}
           {showInviteInput ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              <label style={{ fontSize: '11px', textTransform: 'uppercase', color: 'var(--color-muted)', letterSpacing: '0.06em' }}>
+              <label style={{ fontSize: '11px', textTransform: 'uppercase', color: '#A0A0A0', letterSpacing: '0.06em' }}>
                 PASTE INVITE TOKEN
               </label>
               <div style={{ display: 'flex', gap: '8px' }}>
@@ -298,22 +256,16 @@ export function LoginPage() {
               </div>
               <button
                 onClick={() => { setShowInviteInput(false); setInviteToken(''); }}
-                style={{ background: 'none', border: 'none', color: 'var(--color-muted)', fontSize: '11px', cursor: 'pointer', textAlign: 'left', padding: 0, fontFamily: 'var(--font-mono)' }}
+                style={{ background: 'none', border: 'none', color: '#A0A0A0', fontSize: '11px', cursor: 'pointer', textAlign: 'left', padding: 0, fontFamily: 'var(--font-mono)' }}
               >
                 ← CANCEL
               </button>
             </div>
           ) : (
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Link
-                to="/setup"
-                style={{ fontSize: '11px', color: 'var(--color-muted)', textDecoration: 'none', textTransform: 'uppercase', letterSpacing: '0.06em' }}
-              >
-                FIRST TIME SETUP →
-              </Link>
               <button
                 onClick={() => setShowInviteInput(true)}
-                style={{ background: 'none', border: 'none', color: 'var(--color-muted)', fontSize: '11px', cursor: 'pointer', fontFamily: 'var(--font-mono)', textTransform: 'uppercase', letterSpacing: '0.06em', padding: 0 }}
+                style={{ background: 'none', border: 'none', color: '#A0A0A0', fontSize: '11px', cursor: 'pointer', fontFamily: 'var(--font-mono)', textTransform: 'uppercase', letterSpacing: '0.06em', padding: 0 }}
               >
                 HAVE AN INVITE →
               </button>

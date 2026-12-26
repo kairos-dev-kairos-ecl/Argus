@@ -1,84 +1,92 @@
-/**
- * WebSocket client for live signal streaming.
- *
- * Connects to /ws/signals with cookie-based auth (sent automatically by browser).
- * Reconnects on close with exponential backoff: 1s, 2s, 4s, 8s, 30s (capped).
- */
-
+/** The live stream of signals, at /v1/signals/stream. */
 import type { ArgusSignal } from '../types'
+import { useAuthStore } from '../stores/auth'
+import { isSessionOver, replaceToken } from './http'
 
-// Re-export Signal as alias for plan compatibility
-export type Signal = ArgusSignal
+/** stopped: the server refuses the user, so there are no more attempts. */
+export type StreamStatus = 'connecting' | 'open' | 'reconnecting' | 'stopped'
 
 export interface SignalSocketHandlers {
-  onSignal: (signal: Signal) => void
-  onStatus?: (status: 'connecting' | 'open' | 'closed' | 'error') => void
+  onSignal: (signal: ArgusSignal) => void
+  onStatus?: (status: StreamStatus) => void
 }
 
+const POLICY_VIOLATION = 1008 // the access token was refused, or the session has ended
+const LONGEST_WAIT = 30_000
+// A stream that lasted this long worked, so the next failure is a new one
+const STABLE_AFTER = 10_000
+
 /**
- * Creates a WebSocket connection to /ws/signals.
+ * Opens the stream and keeps it open until the returned function is called. After a
+ * failure it waits longer each time, and for a random part of that, so that not all
+ * dashboards come back at once.
  *
- * @param handlers - Signal and status callbacks
- * @returns Cleanup function — call it to permanently close the socket
+ * The first message is the access token: a browser can send no header with a
+ * WebSocket, and URLs end up in logs. If the token is refused, it is replaced once.
  */
-export function createSignalSocket(handlers: SignalSocketHandlers): () => void {
-  let ws: WebSocket | null = null
-  let attempt = 0
+export function createSignalSocket({ onSignal, onStatus }: SignalSocketHandlers): () => void {
+  let socket: WebSocket | null = null
+  let timer: ReturnType<typeof setTimeout> | undefined
   let closed = false
-  const delays = [1000, 2000, 4000, 8000, 30000]
+  let failures = 0
+  let refreshed = false
+
+  const again = () => {
+    onStatus?.('reconnecting')
+    const wait = Math.min(LONGEST_WAIT, 1000 * 2 ** failures++)
+    timer = setTimeout(connect, wait * (0.5 + Math.random() / 2))
+  }
 
   const connect = () => {
-    if (closed) return
-    handlers.onStatus?.('connecting')
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    ws = new WebSocket(`${proto}//${window.location.host}/ws/signals`)
-
-    ws.onopen = () => {
-      attempt = 0
-      handlers.onStatus?.('open')
-    }
-
-    ws.onmessage = (e) => {
+    const { token } = useAuthStore.getState()
+    const current = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/v1/signals/stream`)
+    socket = current
+    let openSince = 0
+    current.onopen = () => current.send(JSON.stringify({ type: 'auth', token }))
+    current.onmessage = (event) => {
+      let message
       try {
-        handlers.onSignal(JSON.parse(e.data) as Signal)
+        message = JSON.parse(event.data)
       } catch {
-        // Ignore malformed messages
+        return
+      }
+      if (message.type === 'ready') {
+        openSince = Date.now()
+        onStatus?.('open')
+      } else if (message.signal_id) {
+        onSignal(message as ArgusSignal)
       }
     }
-
-    ws.onerror = () => {
-      handlers.onStatus?.('error')
-    }
-
-    ws.onclose = () => {
-      handlers.onStatus?.('closed')
+    current.onclose = async (event) => {
+      if (openSince && Date.now() - openSince > STABLE_AFTER) {
+        failures = 0
+        refreshed = false
+      }
+      let over = false
+      if (event.code === POLICY_VIOLATION) {
+        over = refreshed
+        try {
+          if (!over) await replaceToken(token)
+          refreshed = true
+        } catch (error) {
+          over = isSessionOver(error)
+        }
+      }
       if (closed) return
-      const delay = delays[Math.min(attempt, delays.length - 1)]
-      attempt++
-      setTimeout(connect, delay)
+      if (over) onStatus?.('stopped')
+      else again()
     }
   }
 
+  onStatus?.('connecting')
   connect()
 
   return () => {
     closed = true
-    // Capture local reference, null the outer binding BEFORE close().
-    // The onclose/onerror handlers reference the outer `ws` variable;
-    // by nulling it first we ensure handlers that fire after cleanup
-    // (which can happen when close() is called during CONNECTING under
-    // React StrictMode) see ws === null and their `handlers.onStatus?.('closed')`
-    // / setTimeout(connect, ...) paths effectively no-op (closed === true).
-    const local = ws
-    ws = null
-    // Detach handlers so the browser's CONNECTING-abort error doesn't
-    // bubble to onerror / onclose with a misleading state.
-    if (local) {
-      local.onopen = null
-      local.onmessage = null
-      local.onerror = null
-      local.onclose = null
-      try { local.close() } catch { /* ignore — already closing */ }
+    clearTimeout(timer)
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onclose = null
+      socket.close()
     }
   }
 }

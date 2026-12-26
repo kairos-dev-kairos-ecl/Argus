@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useParams } from 'react-router-dom'
-import axios from 'axios'
+import { apiClient } from '../lib/axios-client'
 
 type ConnectorMode = 'sdk-direct' | 'api-proxy' | 'local-model'
 
@@ -58,13 +58,13 @@ export const ConnectorConfigPage: React.FC = () => {
   const handleTestConnection = async () => {
     try {
       const endpoint =
-        mode === 'api-proxy' ? '/api/v1/connectors/test-proxy' : '/api/v1/connectors/test-local-model'
-      const res = await axios.post(endpoint, config)
+        mode === 'api-proxy' ? '/connectors/test-proxy' : '/connectors/test-local-model'
+      const res = await apiClient.post(endpoint, config)
       setTestResult({ success: true, message: res.data.message })
     } catch (error: any) {
       setTestResult({
         success: false,
-        message: error.response?.data?.error || 'Connection test failed',
+        message: error.message || 'Connection test failed',
       })
     }
   }
@@ -75,14 +75,14 @@ export const ConnectorConfigPage: React.FC = () => {
       return
     }
     try {
-      const res = await axios.get('/api/v1/connectors/models', {
+      const res = await apiClient.get('/connectors/models', {
         params: { server_url: config.local_model.server_url },
       })
       setModels(res.data.models || [])
     } catch (error: any) {
       setTestResult({
         success: false,
-        message: error.response?.data?.error || 'Failed to discover models',
+        message: error.message || 'Failed to discover models',
       })
     }
   }
@@ -90,12 +90,12 @@ export const ConnectorConfigPage: React.FC = () => {
   const handleSave = async () => {
     setIsSaving(true)
     try {
-      await axios.post(`/api/v1/apps/${appId}/connector-config`, config)
+      await apiClient.post(`/apps/${appId}/connector-config`, config)
       setTestResult({ success: true, message: 'Configuration saved successfully' })
     } catch (error: any) {
       setTestResult({
         success: false,
-        message: error.response?.data?.error || 'Failed to save configuration',
+        message: error.message || 'Failed to save configuration',
       })
     } finally {
       setIsSaving(false)

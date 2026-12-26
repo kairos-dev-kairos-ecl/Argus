@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"math/rand"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -14,8 +13,9 @@ import (
 
 var benchmarkCmd = &cobra.Command{
 	Use:   "benchmark",
-	Short: "Run synthetic load test",
-	Long:  `Run a benchmark test against the Argus server to measure performance.`,
+	Short: "Measure how fast the server answers",
+	Long: `Ask the server for its health as often as possible, and show how fast it answers.
+This needs no login. It does not measure how many signals Argus can store.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		duration, _ := cmd.Flags().GetDuration("duration")
 		concurrency, _ := cmd.Flags().GetInt("concurrency")
@@ -36,9 +36,9 @@ type benchmarkMetrics struct {
 	totalRequests   int64
 	successRequests int64
 	failedRequests  int64
-	totalLatency     int64
-	minLatency       int64
-	maxLatency       int64
+	totalLatency    int64
+	minLatency      int64
+	maxLatency      int64
 }
 
 func runBenchmark(target string, duration time.Duration, concurrency int) error {
@@ -131,11 +131,7 @@ func benchmarkWorker(ctx context.Context, target string, metrics *benchmarkMetri
 		default:
 		}
 
-		// Generate random path
-		paths := []string{"/api/v1/signals", "/api/v1/traces", "/api/v1/health", "/api/v1/rules"}
-		path := paths[rand.Intn(len(paths))]
-
-		url := fmt.Sprintf("http://%s%s", target, path)
+		url := fmt.Sprintf("http://%s/health", target)
 
 		startTime := time.Now()
 		resp, err := client.Get(url)
@@ -174,5 +170,5 @@ func init() {
 
 	benchmarkCmd.Flags().DurationP("duration", "d", 60*time.Second, "Duration of benchmark")
 	benchmarkCmd.Flags().IntP("concurrency", "c", 10, "Number of concurrent workers")
-	benchmarkCmd.Flags().String("target", "localhost:9090", "Target server (host:port)")
+	benchmarkCmd.Flags().String("target", "localhost:8080", "Target server (host:port)")
 }

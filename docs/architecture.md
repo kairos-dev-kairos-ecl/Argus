@@ -79,7 +79,7 @@ Three receiver types accept signals at the boundary:
 **OTLP Bridge** (`internal/ingest/receiver_otlp.go`)
 - `POST /v1/traces`, `POST /v1/metrics` — OTLP JSON or protobuf
 - Translates OpenTelemetry spans/metrics into ArgusSignals
-- No auth required (OTLP is open for collector compatibility)
+- Uses the same API key as the HTTP receiver
 
 ### Queue
 
@@ -323,24 +323,19 @@ State management:
 - `useSignalFilters` (Zustand) — filter state persisted across page navigations
 - TanStack Query — server state with auto-refetch
 
-WebSocket: `web/src/lib/websocket.ts` connects to `ws://localhost:8080/ws/signals` for live signal feed. The connection is torn down cleanly before close to suppress StrictMode double-connect noise.
+Requests: `web/src/services/http.ts` adds the access token and the CSRF token, refreshes an expired access token once for all requests that wait for it, and signs the user out only if the server refuses the refresh cookie.
+
+WebSocket: `web/src/services/websocket.ts` connects to `/v1/signals/stream` for the live signal feed and sends the access token as the first message. After a failure it waits longer each time before it connects again.
+
+Browser test: `npm run test:e2e` in `web/` starts a server of its own. It needs Go, Chrome or Edge, and the databases of the Go integration tests; see `web/tests/e2e/argus.ts`.
 
 Styling: Tailwind v4 with CSS variable tokens defined in `web/src/globals.css`. The design system uses a brutalist dark theme (`#0A0A0B` background, `#FFFFFF` primary text).
 
 ---
 
-## TUI (bubbletea)
+## Terminal UI (bubbletea)
 
-Entry point: `cmd/argus/tui/behaviour/cmd.go`
-
-The behaviour TUI is a standalone bubbletea application launched via `argus behaviour`. It talks to the API using a JWT Bearer token (passed via `--token` flag or obtained via CSRF login).
-
-Three views controlled by `model.CurrentView ViewState`:
-- `ViewRunList` — scrollable list of recent traces with layer badges and deviation
-- `ViewRunDetail` — recursive span tree with depth-indented ANSI deviation colouring
-- `ViewRunCompare` — side-by-side comparison of two runs (ADDED/REMOVED layers, delta)
-
-`CurrentView` (not `View`) avoids collision with bubbletea's required `View() string` method.
+Entry point: `cmd/argus/tui/cmd.go`, started with `argus tui`. It uses the same API as the dashboard and the same login, with MFA. `cmd/argus/tui/auth` has the login and the session, `api` the requests and the live stream, and `screens` one file for each screen. Text from signals goes through `safetext`, so that it cannot send control codes to the terminal.
 
 ---
 

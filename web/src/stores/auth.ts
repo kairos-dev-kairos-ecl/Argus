@@ -1,6 +1,8 @@
 import { create } from 'zustand'
 import type { User, AuthState } from '../types'
 import * as authService from '../services/auth-service'
+import { clearCsrfToken } from '../services/csrf'
+import { refreshSession } from '../services/http'
 
 /**
  * Decode user claims from a JWT access token without verifying the signature.
@@ -9,7 +11,9 @@ import * as authService from '../services/auth-service'
  */
 function decodeUserFromJWT(token: string): User | null {
   try {
-    const payload = JSON.parse(atob(token.split('.')[1]))
+    const base64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))
+    const payload = JSON.parse(new TextDecoder().decode(bytes))
     return {
       id: payload.sub,
       email: payload.email,
@@ -28,18 +32,22 @@ interface AuthStateStore extends AuthState {
   // State
   loading: boolean
   error: string | null
-  csrfToken: string | null
-  mfaPending: { challengeToken: string; email: string } | null
+  /** Why the last attempt to sign out failed. The user is then still signed in */
+  logoutError: string | null
+  mfaPending: { mfaToken: string } | null
   // Actions
   login(email: string, password: string): Promise<void>
-  logout(): Promise<void>
-  refreshToken(): Promise<void>
-  validateSession(): Promise<void>
-  setUser(user: User | null): void
-  setAccessToken(token: string): void
-  clearError(): void
-  setMfaPending(state: { challengeToken: string; email: string } | null): void
   completeMfa(code: string): Promise<void>
+  /** Goes back from the MFA code to the password */
+  cancelMfa(): void
+  logout(): Promise<void>
+  /** Signs in with the refresh cookie. See refreshSession for when it fails */
+  refreshToken(): Promise<void>
+  /** Signs in with an access token from the server, or replaces the one there was */
+  setAccessToken(token: string): void
+  /** Forgets the session because the server has ended it */
+  clearSession(): void
+  clearError(): void
   // Checks
   hasPermission(action: string): boolean
   isAdmin(): boolean
@@ -48,152 +56,88 @@ interface AuthStateStore extends AuthState {
   canAccess(requiredRole: 'admin' | 'analyst' | 'viewer'): boolean
 }
 
+const signedOut = { user: null, token: null, is_authenticated: false, mfaPending: null }
+
+function messageOf(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback
+}
+
 /**
- * Auth Store (Wave 4)
- * Manages authentication state with JWT access tokens (memory) and HttpOnly refresh tokens (server).
- *
- * Architecture:
- * - Access Token: Short-lived (15m), stored in memory, sent in Authorization header
- * - Refresh Token: Long-lived (7d), HttpOnly Secure cookie, never exposed to JavaScript
- * - Token Refresh: Automatic on 401, transparent to caller
- * - Revocation: Immediate via /api/v1/auth/logout, cached in Redis
+ * Who is signed in. The access token (15 minutes) is only in memory. The refresh token
+ * is in a cookie that scripts cannot read. services/http.ts uses both.
  */
 export const useAuthStore = create<AuthStateStore>((set, get) => ({
-  user: null,
-  is_authenticated: false,
-  token: null, // In-memory access token only (never stored in localStorage)
+  ...signedOut,
   loading: false,
   error: null,
-  csrfToken: null,
-  mfaPending: null,
+  logoutError: null,
 
-  login: async (email: string, password: string) => {
+  login: async (email, password) => {
     set({ loading: true, error: null })
     try {
       const response = await authService.login(email, password)
-
-      if (response.mfa_required) {
-        // MFA is required — store pending state and wait for completeMfa()
-        set({
-          mfaPending: {
-            challengeToken: response.challenge_token ?? '',
-            email,
-          },
-          is_authenticated: false,
-          token: null,
-          error: null,
-        })
-        return
-      }
-
-      // Normal login — decode user claims from the JWT payload
-      const user = decodeUserFromJWT(response.access_token)
-      set({
-        token: response.access_token,
-        user,
-        is_authenticated: true,
-        mfaPending: null,
-        error: null,
-      })
-      // Refresh token is set as HttpOnly cookie by server
+      if (response.mfa_required) set({ mfaPending: { mfaToken: response.mfa_token ?? '' } })
+      else get().setAccessToken(response.access_token ?? '')
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Login failed'
-      set({ error: message, is_authenticated: false })
+      set({ error: messageOf(error, 'Login failed') })
       throw error
     } finally {
       set({ loading: false })
     }
   },
 
-  setMfaPending: (state) => {
-    set({ mfaPending: state })
-  },
-
-  completeMfa: async (code: string) => {
+  completeMfa: async (code) => {
     const { mfaPending } = get()
     if (!mfaPending) throw new Error('No MFA challenge pending')
     set({ loading: true, error: null })
     try {
-      const response = await authService.mfaChallenge(mfaPending.challengeToken, code)
-      const user = decodeUserFromJWT(response.access_token)
-      set({
-        token: response.access_token,
-        user,
-        is_authenticated: true,
-        mfaPending: null,
-        error: null,
-      })
+      const response = await authService.mfaChallenge(mfaPending.mfaToken, code)
+      get().setAccessToken(response.access_token ?? '')
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'MFA verification failed'
+      const message = messageOf(error, 'MFA verification failed')
       set({ error: message })
+      // Only the password gives another token
+      if (/MFA token/i.test(message)) set({ mfaPending: null, error: 'That took too long. Sign in again.' })
       throw error
     } finally {
       set({ loading: false })
     }
   },
 
+  cancelMfa: () => set({ mfaPending: null, error: null }),
+
   logout: async () => {
-    set({ loading: true })
+    set({ loading: true, logoutError: null })
     try {
-      // Call logout endpoint to revoke refresh token on server
       await authService.logout()
+      clearCsrfToken()
+      set({ ...signedOut, error: null })
     } catch (error) {
-      console.error('Logout error:', error)
+      // The cookie is still there, so the next visit would be signed in again
+      set({ logoutError: messageOf(error, 'The server cannot be reached') })
     } finally {
-      set({
-        user: null,
-        token: null,
-        is_authenticated: false,
-        loading: false,
-      })
+      set({ loading: false })
     }
   },
 
-  refreshToken: async () => {
-    try {
-      const { access_token } = await authService.refreshToken()
-      // Decode user from token so ProtectedRoute has role/permissions immediately
-      const user = decodeUserFromJWT(access_token)
-      set({ token: access_token, user, is_authenticated: true })
-    } catch (error) {
-      // Refresh token expired or not present — user must log in again
-      set({ is_authenticated: false, token: null, user: null })
-    }
+  refreshToken: refreshSession,
+
+  setAccessToken: (token) => {
+    const user = decodeUserFromJWT(token)
+    if (!user) throw new Error('The server sent no valid access token')
+    set({ token, user, is_authenticated: true, mfaPending: null, error: null })
   },
 
-  validateSession: async () => {
-    try {
-      // Try to refresh token first (using httpOnly cookie)
-      const { access_token } = await authService.refreshToken()
-      // If refresh succeeded, verify user is still valid
-      const user = await authService.getProfile(access_token)
-      set({ token: access_token, user: user as User, is_authenticated: true })
-    } catch (error) {
-      // Session invalid or expired
-      set({
-        user: null,
-        token: null,
-        is_authenticated: false,
-      })
-    }
+  clearSession: () => {
+    const wasSignedIn = get().is_authenticated
+    set({ ...signedOut, logoutError: null, error: wasSignedIn ? 'Your session has ended. Sign in again.' : null })
   },
 
-  setAccessToken: (token: string) => {
-    set({ token })
-  },
-
-  setUser: (user: User | null) => {
-    set({ user, is_authenticated: !!user })
-  },
-
-  clearError: () => {
-    set({ error: null })
-  },
+  clearError: () => set({ error: null }),
 
   hasPermission: (action: string): boolean => {
     const { user } = get()
-    if (!user || !('permissions' in user)) return false
-    return (user as any).permissions?.includes(action) ?? false
+    return user?.permissions.includes(action) ?? false
   },
 
   isAdmin: (): boolean => {

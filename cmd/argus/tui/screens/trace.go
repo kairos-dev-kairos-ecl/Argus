@@ -3,16 +3,18 @@
 // Cross-screen contract: Enter=open, Esc=back, /=filter, r=refresh, ?=help (global), q=quit (global)
 //
 // Local bindings:
-//   up/k     — move cursor up (navigation, no contract conflict)
-//   down/j   — move cursor down
-//   enter/space — expand/collapse layer node (compliant: enter=open/confirm)
-//   b        — back to signals [DEVIATION: Esc also works via global contract; b is an alias for familiarity]
-//   r        — reload trace (compliant: r=refresh)
+//
+//	up/k     — move cursor up (navigation, no contract conflict)
+//	down/j   — move cursor down
+//	enter/space — expand/collapse layer node (compliant: enter=open/confirm)
+//	b        — back to signals [DEVIATION: Esc also works via global contract; b is an alias for familiarity]
+//	r        — reload trace (compliant: r=refresh)
 package screens
 
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/argusxdr/argus/cmd/argus/tui/api"
@@ -34,14 +36,14 @@ type TraceGoBackMsg struct{}
 
 // traceNode is one entry in the flat renderable tree.
 type traceNode struct {
-	layer     int
-	category  string
-	signalID  string
-	message   string
-	anomaly   float64
-	isLayer   bool // true = layer heading row
+	layer      int
+	category   string
+	signalID   string
+	message    string
+	anomaly    float64
+	isLayer    bool // true = layer heading row
 	isCategory bool // true = category sub-heading
-	expanded  bool
+	expanded   bool
 }
 
 // TraceModel is the Bubbletea model for the Trace Investigation screen.
@@ -64,6 +66,7 @@ type TraceModel struct {
 	loading   bool
 	spinner   spinner.Model
 	err       string
+	width     int // of the window
 }
 
 // NewTraceModel creates the trace screen. apiClient may be nil in tests.
@@ -100,7 +103,7 @@ func (m TraceModel) fetchTrace(traceID string) tea.Cmd {
 	return func() tea.Msg {
 		// GET /api/v1/traces/{traceId} returns TraceResponse{spans:[SpanView]}
 		// SpanView.layer is the proto enum string ("L1_HARDWARE" etc.), not int.
-		path := fmt.Sprintf("/api/v1/traces/%s", traceID)
+		path := "/api/v1/traces/" + url.PathEscape(traceID)
 		var tr api.TraceResponse
 		if err := client.Get(context.Background(), path, &tr); err != nil {
 			return TraceLoadedMsg{TraceID: traceID, Err: err}
@@ -131,6 +134,10 @@ func (m TraceModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // UpdateTrace is the type-safe update method.
 func (m TraceModel) UpdateTrace(msg tea.Msg) (TraceModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		return m, nil
+
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
@@ -263,7 +270,7 @@ func (m TraceModel) View() string {
 	}
 
 	if m.err != "" {
-		sb.WriteString(theme.ErrorText.Render("Error: " + m.err))
+		sb.WriteString(errorText(m.err, m.width))
 		sb.WriteString("\n")
 		sb.WriteString(theme.Muted.Render("[r] retry  [b] back"))
 		return theme.Panel.Render(sb.String())

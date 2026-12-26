@@ -35,10 +35,11 @@ type FallbackLimiter struct {
 }
 
 // NewFallbackLimiter returns a FallbackLimiter with its own connections to Redis.
-// Redis need not be there yet.
-func NewFallbackLimiter(redisAddr string, log *zap.Logger) *FallbackLimiter {
+// Redis need not be there yet. The password can be empty.
+func NewFallbackLimiter(redisAddr, password string, log *zap.Logger) *FallbackLimiter {
 	client := redis.NewClient(&redis.Options{
 		Addr:                  redisAddr,
+		Password:              password,
 		DialTimeout:           redisTimeout,
 		PoolTimeout:           redisTimeout,
 		ContextTimeoutEnabled: true, // or a server that hangs is waited for much longer

@@ -54,6 +54,21 @@ func New(cfg Config) *Router {
 	return &Router{cfg: cfg}
 }
 
+// Fallback is the pattern for every path that has no route and is not meant for
+// programs: see isPage. A route with it does not hide that a path has other methods.
+const Fallback = "/*"
+
+// notPages are the first parts of paths that programs use. A wrong path there gets
+// an error that a program understands, even if there is a Fallback.
+var notPages = []string{"api", "v1", "health", "metrics", "debug"}
+
+// isPage reports whether somebody with a browser may have asked for the path.
+func isPage(path string) bool {
+	parts := strings.Split(strings.TrimLeft(path, "/"), "/")
+	return !slices.Contains(notPages, strings.ToLower(parts[0])) &&
+		!slices.Contains(parts, ".") && !slices.Contains(parts, "..") // browsers resolve these
+}
+
 // Handle adds a route. Build reports what is wrong with it.
 func (rt *Router) Handle(method, pattern string, a Access, h http.Handler) {
 	rt.routes = append(rt.routes, Route{Method: method, Pattern: pattern, Access: a, handler: h})
@@ -106,7 +121,12 @@ func (rt *Router) Build() (http.Handler, error) {
 	// Before everything that belongs to a route, such as rate limits: another site
 	// must not use up what its visitors are allowed
 	mux.Use(crossOrigin)
-	mux.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+	fallback := map[string]http.Handler{} // by method
+	mux.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		if h := fallback[r.Method]; h != nil && isPage(r.URL.Path) {
+			h.ServeHTTP(w, r)
+			return
+		}
 		writeError(w, http.StatusNotFound, "not found")
 	})
 	mux.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
@@ -136,7 +156,13 @@ func (rt *Router) Build() (http.Handler, error) {
 			continue
 		}
 		seen[key] = true
-		mux.Method(r.Method, r.Pattern, r.Access.guard(rt.cfg, r.handler))
+		h := r.Access.guard(rt.cfg, r.handler)
+		if r.Pattern == Fallback {
+			// For chi, /* would also match paths that only have another method
+			fallback[r.Method] = h
+			continue
+		}
+		mux.Method(r.Method, r.Pattern, h)
 	}
 	if err := errors.Join(problems...); err != nil {
 		return nil, err

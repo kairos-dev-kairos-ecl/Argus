@@ -1,17 +1,10 @@
 /**
- * Core API Service Layer
- *
- * Provides typed async functions for all Argus backend endpoints.
- * Automatically handles:
- * - JWT token injection from auth store
- * - Error transformation to ApiError
- * - Network error handling with helpful messages
- * - 401 token refresh (delegated to apiRequest wrapper)
+ * Functions for the endpoints with signals, traces, queries and alerts. What they have
+ * in common, such as tokens and errors, is in http.ts.
  */
 
-import { useAuthStore } from '../stores/auth'
+import { request as httpRequest } from './http'
 import { ApiError } from './types'
-import { getCsrfToken, fetchCsrfToken } from './csrf'
 import type {
   SignalsRequest,
   SignalsResponse,
@@ -22,199 +15,7 @@ import type {
   AlertsResponse,
   AggregationsResponse,
 } from './types'
-
-// ============================================================================
-// CONFIGURATION
-// ============================================================================
-
-// Relative paths — Vite proxies to :8082 in dev, Go serves same origin in prod
-const API_BASE_URL = ''
-
-// ============================================================================
-// HTTP REQUEST HELPER
-// ============================================================================
-
-/**
- * Internal options extended with re-entry guards.
- */
-interface HttpRequestOptions extends RequestInit {
-  /** Set to true to prevent infinite loop on 401 refresh retry */
-  _refreshRetried?: boolean
-  /** Set to true to prevent infinite loop on 403 CSRF retry */
-  _csrfRetried?: boolean
-}
-
-/**
- * Core HTTP request wrapper with auth token injection and error handling.
- *
- * Handles:
- * - JWT Authorization header injection
- * - CSRF token injection for mutating requests (POST/PUT/DELETE/PATCH)
- * - 401 token refresh with single retry
- * - 429 rate-limit surfacing (Retry-After header → ApiError.details.retry_after_seconds)
- * - 403 CSRF token expiry with single refetch + retry
- *
- * @param url - Relative URL (e.g., '/v1/signals')
- * @param options - Fetch options (extended with _csrfRetried guard)
- * @returns Parsed response or throws ApiError
- */
-async function httpRequest<T>(
-  url: string,
-  options: HttpRequestOptions = {}
-): Promise<T> {
-  const authStore = useAuthStore.getState()
-  const fullUrl = `${API_BASE_URL}${url}`
-
-  const headers = new Headers(options.headers || {})
-
-  // Inject Authorization header
-  if (authStore.token) {
-    headers.set('Authorization', `Bearer ${authStore.token}`)
-  }
-
-  // Determine HTTP method
-  const method = (options.method || 'GET').toUpperCase()
-
-  // Inject CSRF token for state-mutating methods
-  if (method !== 'GET' && method !== 'HEAD') {
-    let token = getCsrfToken()
-    if (!token) {
-      token = await fetchCsrfToken()
-    }
-    if (token) {
-      headers.set('X-CSRF-Token', token)
-    }
-  }
-
-  // Set Content-Type for JSON if body is present
-  if (!headers.has('Content-Type') && options.body) {
-    headers.set('Content-Type', 'application/json')
-  }
-
-  try {
-    const response = await fetch(fullUrl, {
-      ...options,
-      headers,
-      credentials: 'include', // Include httpOnly cookies for refresh token
-    })
-
-    // Handle 429 - rate limited
-    if (response.status === 429) {
-      const retryAfter = response.headers.get('Retry-After')
-      const retryAfterSeconds = parseInt(retryAfter || '60', 10)
-      throw new ApiError(
-        429,
-        { retry_after_seconds: retryAfterSeconds },
-        `Rate limited — retry in ${retryAfterSeconds}s`
-      )
-    }
-
-    // Handle 401 - trigger token refresh (single retry)
-    if (response.status === 401 && !options._refreshRetried) {
-      try {
-        const refreshResponse = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
-          method: 'POST',
-          credentials: 'include',
-        })
-
-        if (refreshResponse.ok) {
-          const data = await refreshResponse.json()
-          authStore.setAccessToken(data.access_token)
-
-          // Retry request with new token (mark as retried to avoid loop)
-          return httpRequest<T>(url, {
-            ...options,
-            _refreshRetried: true,
-          })
-        } else {
-          // Refresh failed - logout user
-          await authStore.logout()
-          throw new ApiError(401, null, 'Session expired - please login again')
-        }
-      } catch (error) {
-        if (error instanceof ApiError) throw error
-        await authStore.logout()
-        throw new ApiError(401, null, 'Token refresh failed')
-      }
-    }
-
-    // Parse response body
-    let data: unknown
-    try {
-      data = await response.json()
-    } catch {
-      data = null
-    }
-
-    // Handle 403 - may be a CSRF token expiry (single retry)
-    if (
-      response.status === 403 &&
-      !options._csrfRetried &&
-      data !== null &&
-      typeof data === 'object' &&
-      'error' in data &&
-      typeof (data as any).error === 'string' &&
-      (data as any).error.toLowerCase().includes('csrf')
-    ) {
-      // Refetch CSRF token and retry once
-      await fetchCsrfToken()
-      return httpRequest<T>(url, {
-        ...options,
-        _csrfRetried: true,
-      })
-    }
-
-    // Check for other error statuses
-    if (!response.ok) {
-      console.error(`HTTP ${response.status}:`, data)
-      throw new ApiError(
-        response.status,
-        data,
-        getErrorMessage(response.status, data)
-      )
-    }
-
-    return data as T
-  } catch (error) {
-    // Handle network errors
-    if (error instanceof ApiError) {
-      throw error
-    }
-
-    if (error instanceof TypeError) {
-      console.error('Network error:', error)
-      throw new ApiError(
-        0,
-        error,
-        'Network error - backend may be offline'
-      )
-    }
-
-    throw new ApiError(500, error, 'Unexpected error')
-  }
-}
-
-/**
- * Extract helpful error message from API response.
- */
-function getErrorMessage(status: number, data: unknown): string {
-  if (typeof data === 'object' && data !== null && 'message' in data) {
-    return (data as any).message
-  }
-
-  const messages: Record<number, string> = {
-    400: 'Bad request',
-    401: 'Unauthorized',
-    403: 'Access denied',
-    404: 'Not found',
-    408: 'Request timeout',
-    429: 'Too many requests',
-    500: 'Server error',
-    503: 'Service unavailable',
-  }
-
-  return messages[status] || `HTTP ${status}`
-}
+import type { Detection, Span } from '../types'
 
 // ============================================================================
 // SIGNALS API
@@ -267,6 +68,14 @@ export async function getLayerStatus(): Promise<LayerStatusResponse> {
 // TRACE API
 // ============================================================================
 
+/** A trace as the server has it: its spans are signals. */
+interface ServerTrace {
+  trace_id: string
+  spans: Span[] | null
+  detections: Detection[] | null
+  duration_ms: number
+}
+
 /**
  * Fetch complete trace with spans and detections.
  *
@@ -280,7 +89,22 @@ export async function getTrace(traceId: string): Promise<TraceResponse> {
   if (!traceId) {
     throw new ApiError(400, null, 'Trace ID is required')
   }
-  return httpRequest<TraceResponse>(`/api/v1/traces/${traceId}`)
+  const trace = await httpRequest<ServerTrace>(`/api/v1/traces/${encodeURIComponent(traceId)}`)
+  return {
+    trace_id: trace.trace_id,
+    duration_ms: trace.duration_ms,
+    detections: trace.detections ?? [],
+    spans: (trace.spans ?? []).map((span) => ({
+      span_id: span.signal_id,
+      parent_span_id: span.parent_signal_id,
+      name: span.message,
+      start_ms: Date.parse(span.start_time),
+      duration_ms: span.duration_ms,
+      layer: Number(/^L(\d+)_/.exec(span.layer)?.[1] ?? 0), // such as L5_OUTPUT
+      layer_name: span.layer,
+      category: span.message,
+    })),
+  }
 }
 
 // ============================================================================
@@ -303,7 +127,7 @@ export async function executeQuery(request: QueryRequest): Promise<QueryResponse
 
   return httpRequest<QueryResponse>('/api/v1/query', {
     method: 'POST',
-    body: JSON.stringify({ sql: request.sql ?? request.query }),
+    body: { sql: request.sql ?? request.query },
   })
 }
 
@@ -394,7 +218,7 @@ export async function getAggregations(
  */
 export async function healthCheck(): Promise<boolean> {
   try {
-    const response = await fetch(`${API_BASE_URL}/health`, {
+    const response = await fetch('/health', {
       method: 'GET',
       credentials: 'include',
     })

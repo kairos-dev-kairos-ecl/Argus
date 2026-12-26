@@ -25,7 +25,7 @@ Use the main navigation menu (sidebar on desktop, hamburger menu on mobile) to a
 - Query: SQL editor for ad-hoc analysis
 - Configuration: System settings and rule editor
 - Users: User management (admin only)
-- Audit Log: Immutable audit trail (admin/analyst only)
+- Audit Log: Immutable audit trail (admin only)
 
 ## Workflows
 
@@ -54,7 +54,7 @@ Use the main navigation menu (sidebar on desktop, hamburger menu on mobile) to a
 
 ### Managing Rules
 
-*Available to admin users only*
+*Available to admin users only. On a new installation the page does not work yet: see [Known gaps](security.md#known-gaps)*
 
 1. **Navigate to Configuration > Rules**
 2. **Edit YAML**: Write or paste rules in the editor
@@ -72,11 +72,11 @@ Use the main navigation menu (sidebar on desktop, hamburger menu on mobile) to a
    - Roles: Admin (full access), Analyst (read+investigate), Viewer (read-only)
 3. **Manage Roles**: Use role dropdown to change user role
 4. **Suspend User**: Click "Suspend" to disable account
-5. **Reset Password**: Click "Reset PW" to send reset email
+5. **Reset Password**: `argus users reset-password`, see [security.md](security.md#if-somebody-cannot-log-in)
 
 ### Audit Log
 
-*Available to admin and analyst users*
+*Available to admin users only*
 
 1. **Navigate to Audit Log**
 2. **Filter**: Use filter controls to narrow results

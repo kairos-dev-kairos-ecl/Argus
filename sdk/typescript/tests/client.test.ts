@@ -9,11 +9,12 @@ describe('ArgusClient', () => {
   let client: ArgusClient;
 
   beforeEach(async () => {
-    client = new ArgusClient(
-      'http://localhost:8080',
-      'test-app',
-      '1.0.0',
-    );
+    client = new ArgusClient({
+      baseUrl: 'http://localhost:8080',
+      appId: 'test-app',
+      appVersion: '1.0.0',
+      closeTimeout: 100, // nothing answers there
+    });
     await client.initialize();
   });
 
@@ -46,7 +47,7 @@ describe('ArgusClient', () => {
   });
 
   test('should fail gracefully on unreachable server', async () => {
-    const unreachableClient = new ArgusClient('http://unreachable-server:9999');
+    const unreachableClient = new ArgusClient({ baseUrl: 'http://unreachable-server:9999', closeTimeout: 100 });
     await unreachableClient.initialize();
 
     const result = await unreachableClient.emitSignal(
@@ -55,7 +56,10 @@ describe('ArgusClient', () => {
       Severity.HIGH,
     );
 
-    expect(result).toBe(false);
+    // The signal is kept and sent later: emitting does not wait for the server
+    expect(result).toBe(true);
+    expect(unreachableClient.getStats().bufferSize).toBe(1);
+    await unreachableClient.close();
   });
 
   test('should emit signal without context', async () => {

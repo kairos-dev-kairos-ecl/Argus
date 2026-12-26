@@ -28,7 +28,7 @@ func TestAPIClient_AuthHeaderNotQueryParam(t *testing.T) {
 	defer srv.Close()
 
 	state := auth.NewAuthState()
-	state.Set("my-access-token", "my-refresh", time.Now().Add(time.Hour), "user@example.com", "admin")
+	state.Set("my-access-token", time.Now().Add(time.Hour), "user@example.com", "admin")
 
 	authClient := auth.NewClient(srv.URL)
 	client := api.NewClient(srv.URL, state, authClient)
@@ -76,7 +76,7 @@ func TestAPIClient_401_RefreshAndRetry(t *testing.T) {
 	defer srv.Close()
 
 	state := auth.NewAuthState()
-	state.Set("stale-token", "my-refresh", time.Now().Add(time.Hour), "user@example.com", "admin")
+	state.Set("stale-token", time.Now().Add(time.Hour), "user@example.com", "admin")
 
 	authClient := auth.NewClient(srv.URL)
 	client := api.NewClient(srv.URL, state, authClient)
@@ -99,7 +99,7 @@ func TestAPIClient_401_RefreshFail_ClearsState(t *testing.T) {
 	defer srv.Close()
 
 	state := auth.NewAuthState()
-	state.Set("stale-token", "stale-refresh", time.Now().Add(time.Hour), "user@example.com", "admin")
+	state.Set("stale-token", time.Now().Add(time.Hour), "user@example.com", "admin")
 
 	authClient := auth.NewClient(srv.URL)
 	client := api.NewClient(srv.URL, state, authClient)

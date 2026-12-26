@@ -7,9 +7,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/local/bin/argus</string>
-		<string>server</string>
-		<string>start</string>
-		<string>-d</string>
+		<string>api</string>
 	</array>
 	<key>KeepAlive</key>
 	<true/>

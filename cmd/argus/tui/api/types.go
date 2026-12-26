@@ -2,8 +2,11 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"time"
+
+	"github.com/argusxdr/argus/cmd/argus/tui/safetext"
 )
 
 // ProtoTime handles both timestamp shapes that the Argus backend may emit:
@@ -108,9 +111,9 @@ type Rule struct {
 	Enabled     bool   `json:"enabled"`
 	// YAML holds the raw config JSON from the backend; named YAML for historical
 	// compatibility with the editor workflow (launchEditor writes it to a temp file).
-	YAML      string `json:"-"` // populated by UnmarshalJSON from "config"
-	CreatedAt string `json:"created_at"` // RFC3339 string
-	UpdatedAt string `json:"updated_at"` // RFC3339 string
+	YAML      string `json:"-" safetext:"text"` // populated by UnmarshalJSON from "config"
+	CreatedAt string `json:"created_at"`        // RFC3339 string
+	UpdatedAt string `json:"updated_at"`        // RFC3339 string
 }
 
 // ruleJSON is the intermediate struct for decoding the backend RuleView JSON.
@@ -141,12 +144,13 @@ func (r *Rule) UnmarshalJSON(data []byte) error {
 	r.CreatedAt = rj.CreatedAt
 	r.UpdatedAt = rj.UpdatedAt
 	if len(rj.Config) > 0 {
-		// Pretty-print the config JSON so the editor shows readable content.
-		if pretty, err := json.MarshalIndent(rj.Config, "", "  "); err == nil {
-			r.YAML = string(pretty)
-		} else {
-			r.YAML = string(rj.Config)
+		// Pretty-print the config JSON so the editor shows readable content. What a
+		// terminal must not get is escaped, so it still is the same rule.
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, rj.Config, "", "  "); err != nil {
+			return err
 		}
+		r.YAML = safetext.JSON(pretty.String())
 	}
 	return nil
 }
@@ -155,7 +159,7 @@ func (r *Rule) UnmarshalJSON(data []byte) error {
 // Matches the auditEntryDTO struct serialized by handleListAuditLog.
 type AuditEntry struct {
 	ID           string                 `json:"id"`
-	Timestamp    string                 `json:"timestamp"`  // RFC3339 string
+	Timestamp    string                 `json:"timestamp"` // RFC3339 string
 	Action       string                 `json:"action"`
 	ActorID      *string                `json:"actor_id"`
 	ActorEmail   *string                `json:"actor_email"`
@@ -166,10 +170,14 @@ type AuditEntry struct {
 	Metadata     map[string]interface{} `json:"metadata"`
 }
 
-// ActorEmailStr returns the actor email string, or empty string if nil.
+// ActorEmailStr returns the actor's email or, as the server often does not say it,
+// their user ID. It is empty if nobody was signed in.
 func (e AuditEntry) ActorEmailStr() string {
-	if e.ActorEmail != nil {
+	switch {
+	case e.ActorEmail != nil:
 		return *e.ActorEmail
+	case e.ActorID != nil:
+		return *e.ActorID
 	}
 	return ""
 }
@@ -217,21 +225,4 @@ var SpanLayerInt = map[string]int{
 	"L8_AGENTS":          8,
 	"L9_API_GATEWAY":     9,
 	"L10_APPLICATION":    10,
-}
-
-// WSMsg is the envelope for WebSocket messages from /api/v1/signals/stream.
-type WSMsg struct {
-	Type    string `json:"type"`
-	Payload Signal `json:"payload"`
-}
-
-// APIError is a typed error returned when the backend responds with a non-2xx
-// status code.
-type APIError struct {
-	Status  int
-	Message string
-}
-
-func (e *APIError) Error() string {
-	return e.Message
 }

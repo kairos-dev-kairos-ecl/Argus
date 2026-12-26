@@ -6,12 +6,15 @@ for fail-open behavior when Argus is unreachable.
 """
 
 import asyncio
+import logging
 import time
 from collections import deque
-from typing import Optional
+from typing import Any, Optional
 from dataclasses import dataclass
 
 from .gen.argus.v1 import signal_pb2
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -21,6 +24,13 @@ class BufferStats:
     total_dropped: int = 0
     buffer_size: int = 0
     last_flush: Optional[float] = None
+
+
+def _number_taken(result: Any, count: int) -> int:
+    """How many of count signals an emit function took. Without a number it is all."""
+    if isinstance(result, bool) or not isinstance(result, int):
+        return count
+    return max(0, min(result, count))
 
 
 class SignalBuffer:
@@ -45,6 +55,7 @@ class SignalBuffer:
         self.drop_counter = 0
         self.stats = BufferStats()
         self._lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
         self._flush_task: Optional[asyncio.Task] = None
 
     async def add(self, signal: signal_pb2.ArgusSignal) -> bool:
@@ -70,32 +81,30 @@ class SignalBuffer:
         Flush buffered signals using the provided emit function.
 
         Args:
-            emit_fn: Async function to emit signals (receives list of signals)
+            emit_fn: Async function to emit signals (receives list of signals). If it
+                returns a number, as ArgusClient.send_signals does, that is how many
+                it took. It has dropped the others, and they are counted as dropped
 
         Returns:
             Number of signals flushed
         """
-        async with self._lock:
-            if not self.buffer:
-                return 0
-
-            # Get all buffered signals
+        # Signals can be added meanwhile. These stay in the buffer until they are sent,
+        # so that it never has more than max_size
+        async with self._flush_lock:
             signals = list(self.buffer)
-            self.buffer.clear()
-
-            try:
-                await emit_fn(signals)
-                self.stats.last_flush = time.time()
-                return len(signals)
-            except Exception as e:
-                # Re-add signals on failure (fail-open)
-                for signal in signals:
-                    try:
-                        self.buffer.append(signal)
-                    except IndexError:
-                        self.drop_counter += 1
-                        self.stats.total_dropped += 1
+            if not signals:
                 return 0
+            try:
+                taken = _number_taken(await emit_fn(signals), len(signals))
+            except Exception as e:
+                logger.warning("Failed to flush signals, they are kept: %s", type(e).__name__)
+                return 0
+            for _ in signals:
+                self.buffer.popleft()
+            self.drop_counter += len(signals) - taken
+            self.stats.total_dropped += len(signals) - taken
+            self.stats.last_flush = time.time()
+            return taken
 
     async def start_auto_flush(self, emit_fn):
         """
@@ -112,7 +121,7 @@ class SignalBuffer:
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
-                    print(f"Error in auto flush: {e}")
+                    logger.warning("Error in auto flush: %s", type(e).__name__)
 
         self._flush_task = asyncio.create_task(auto_flush())
 
@@ -162,6 +171,8 @@ class SignalBuffer:
         timestamp = Timestamp()
         timestamp.FromDatetime(now)
 
+        dropped = self.drop_counter
+
         # Create a special drop-counter signal
         signal = signal_pb2.ArgusSignal(
             signal_id=signal_id,
@@ -185,11 +196,11 @@ class SignalBuffer:
         signal.source.CopyFrom(source)
 
         # Add context with drop count
-        ctx = signal_pb2.ContextL10(placeholder=f"dropped_signals={self.drop_counter}")
+        ctx = signal_pb2.ContextL10(custom_attributes={"dropped_signals": str(dropped)})
         signal.context_l10.CopyFrom(ctx)
 
         try:
-            await emit_fn([signal])
-            self.drop_counter = 0  # Reset after successful emit
+            if _number_taken(await emit_fn([signal]), 1):
+                self.drop_counter -= dropped  # More can have been dropped meanwhile
         except Exception as e:
-            print(f"Failed to emit drop counter signal: {e}")
+            logger.warning("Failed to emit drop counter signal: %s", type(e).__name__)

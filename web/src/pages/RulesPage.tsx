@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import axios from 'axios'
+import { apiClient } from '../lib/axios-client'
 
 interface Rule {
   id: string
@@ -24,7 +24,7 @@ export const RulesPage: React.FC = () => {
   const { data: rules = [], isLoading, refetch } = useQuery({
     queryKey: ['rules'],
     queryFn: async () => {
-      const res = await axios.get('/api/v1/rules')
+      const res = await apiClient.get('/rules')
       return res.data.rules || []
     },
     staleTime: 30000,
@@ -32,7 +32,7 @@ export const RulesPage: React.FC = () => {
 
   const handleToggle = async (rule: Rule) => {
     try {
-      await axios.patch(`/api/v1/rules/${rule.id}`, {
+      await apiClient.patch(`/rules/${rule.id}`, {
         enabled: !rule.enabled,
       })
       refetch()
@@ -44,7 +44,7 @@ export const RulesPage: React.FC = () => {
   const handleDelete = async (ruleId: string) => {
     if (!window.confirm('Delete this rule? This cannot be undone.')) return
     try {
-      await axios.delete(`/api/v1/rules/${ruleId}`)
+      await apiClient.delete(`/rules/${ruleId}`)
       refetch()
     } catch (error) {
       console.error('Failed to delete rule:', error)
@@ -197,7 +197,7 @@ const RuleEditorModal: React.FC<{
 
   const handleValidate = async () => {
     try {
-      const res = await axios.post('/api/v1/rules/validate', { yaml })
+      const res = await apiClient.post('/rules/validate', { yaml })
       setValidationResult({
         valid: res.data.valid,
         errors: res.data.errors || [],
@@ -205,7 +205,7 @@ const RuleEditorModal: React.FC<{
     } catch (error: any) {
       setValidationResult({
         valid: false,
-        errors: [error.response?.data?.error || 'Validation failed'],
+        errors: [error.message || 'Validation failed'],
       })
     }
   }
@@ -218,13 +218,13 @@ const RuleEditorModal: React.FC<{
     setIsSaving(true)
     try {
       if (rule) {
-        await axios.patch(`/api/v1/rules/${rule.id}`, {
+        await apiClient.patch(`/rules/${rule.id}`, {
           name,
           category,
           yaml_content: yaml,
         })
       } else {
-        await axios.post('/api/v1/rules', {
+        await apiClient.post('/rules', {
           name,
           category,
           yaml_content: yaml,
@@ -354,7 +354,7 @@ const RuleTestModal: React.FC<{ rule: Rule; onClose: () => void }> = ({
   const handleDryRun = async () => {
     setIsTesting(true)
     try {
-      const res = await axios.post(`/api/v1/rules/${rule.id}/dry-run`, {
+      const res = await apiClient.post(`/rules/${rule.id}/dry-run`, {
         time_range_hours: 24,
       })
       setTestResult(res.data)

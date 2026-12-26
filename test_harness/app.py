@@ -2,6 +2,7 @@
 Test Harness Application — Simulates LLM + RAG + Agent workflows for Argus validation
 """
 
+import os
 import asyncio
 import time
 import uuid
@@ -429,7 +430,7 @@ class ArgusTestApp:
 
 async def main():
     """Test the app"""
-    async with ArgusClient("http://localhost:8080") as argus:
+    async with ArgusClient("http://localhost:8080", api_key=os.environ.get("ARGUS_API_KEY")) as argus:
         async with OllamaClient("http://localhost:11434") as ollama:
             app = ArgusTestApp(argus, ollama)
 

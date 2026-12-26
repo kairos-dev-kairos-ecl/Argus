@@ -645,14 +645,14 @@ func TestServer(t *testing.T) {
 			"GET /v1/signals?app_id=a": 401, "GET /v1/schema/signals": 401, "POST /v1/signals": 401,
 			"GET /api/v1/health/details": 401, "GET /api/v1/rules": 401,
 			"GET /metrics": 404, "GET /metrics/ingest": 404, "GET /api/v1/unknown": 404, "GET /v1/unknown": 404,
-			"GET /debug/pprof/": 404, "GET /": 404,
+			"GET /debug/pprof/": 404, "POST /": 404,
 		} {
 			method, path, _ := strings.Cut(route, " ")
 			status, header, body := s.send(t, method, path, "")
 			assert.Equal(t, want, status, "%s: %s", route, body)
 			assert.Equal(t, "no-store", header.Get("Cache-Control"), route)
 			assert.Equal(t, "nosniff", header.Get("X-Content-Type-Options"), route)
-			assert.Equal(t, "frame-ancestors 'none'", header.Get("Content-Security-Policy"), route)
+			assert.Contains(t, header.Get("Content-Security-Policy"), "frame-ancestors 'none'", route)
 			assert.Empty(t, header.Get("Strict-Transport-Security"), route)
 		}
 		status, _, body := s.send(t, "GET", "/health", "")

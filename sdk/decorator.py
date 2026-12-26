@@ -9,13 +9,19 @@ Usage:
 
 import asyncio
 import functools
+import logging
 import time
 import uuid
 from typing import Any, Callable, Optional
-from datetime import datetime, timezone
 
 from .client import ArgusClient, Layer, Severity
-from .signal_builder import SignalBuilder
+from .signal_builder import SignalBuilder, error_text
+
+logger = logging.getLogger(__name__)
+
+
+def _describe(error: Exception) -> str:
+    return error_text(error) or type(error).__name__
 
 
 class ArgusObserver:
@@ -70,7 +76,7 @@ class ArgusObserver:
                     duration_ms=duration_ms,
                     trace_id=trace_id,
                     success=False,
-                    error=str(e),
+                    error=_describe(e),
                 )
                 raise
 
@@ -101,7 +107,7 @@ class ArgusObserver:
                     duration_ms=duration_ms,
                     trace_id=trace_id,
                     success=False,
-                    error=str(e),
+                    error=_describe(e),
                 )
                 raise
 
@@ -134,7 +140,7 @@ class ArgusObserver:
             )
         except Exception as e:
             # Fail-open: log but don't raise
-            print(f"Failed to emit signal: {e}")
+            logger.error("Failed to emit signal: %s", type(e).__name__)
 
     def _emit_signal_sync(
         self,
@@ -148,22 +154,18 @@ class ArgusObserver:
         if not self.client:
             return  # Fail-open: drop signal if no client
 
-        # Fire and forget in background
         try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-
-        asyncio.create_task(
-            self._emit_signal(
+            self.client.emit_nowait(
+                layer=self.layer,
+                category=self.category,
+                severity=Severity.HIGH if error else self.severity,
                 duration_ms=duration_ms,
                 trace_id=trace_id,
-                success=success,
-                result=result,
-                error=error,
+                context={"error": error} if error else {},
             )
-        )
+        except Exception as e:
+            # Fail-open: log but don't raise
+            logger.error("Failed to emit signal: %s", type(e).__name__)
 
 
 def observe(

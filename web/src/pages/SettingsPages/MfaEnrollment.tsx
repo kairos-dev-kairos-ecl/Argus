@@ -1,225 +1,121 @@
+import { useState } from 'react'
+import { mfaDisable, mfaEnroll, mfaVerify, type MfaEnrollResponse } from '../../services/auth-service'
+import { ApiError } from '../../services/types'
+import { Button, CopyButton, ErrorMessage, Field, Section } from '../../components/form'
+
 /**
- * MfaEnrollment
- *
- * Phase 6 MFA enrollment flow:
- * 1. BEGIN ENROLLMENT button calls mfaEnroll() → returns secret, qr_code_data_url, backup_codes
- * 2. Show QR code + manual key + backup codes
- * 3. User enters 6-digit code → mfaVerify(code) → shows success
+ * Turns MFA on (password, then a code from the app, then backup codes to keep) and off
+ * (a code of either kind).
  */
-
-import { useState } from 'react';
-import { mfaEnroll, mfaVerify } from '../../services/auth-service';
-
-const sectionStyle: React.CSSProperties = {
-  padding: '24px',
-  fontFamily: 'var(--font-mono)',
-  color: 'var(--color-text)',
-};
-
-const titleStyle: React.CSSProperties = {
-  fontFamily: 'var(--font-display)',
-  fontSize: '20px',
-  color: 'var(--color-primary)',
-  textTransform: 'uppercase',
-  marginBottom: '16px',
-};
-
-const btnPrimaryStyle: React.CSSProperties = {
-  border: '1px solid var(--color-primary)',
-  color: 'var(--color-primary)',
-  background: 'transparent',
-  fontFamily: 'var(--font-mono)',
-  fontSize: '12px',
-  padding: '6px 10px',
-  cursor: 'pointer',
-  textTransform: 'uppercase',
-  letterSpacing: '0.05em',
-};
-
-const inputStyle: React.CSSProperties = {
-  border: 'var(--border-stark)',
-  background: 'var(--color-background)',
-  fontFamily: 'var(--font-mono)',
-  fontSize: '12px',
-  padding: '6px 10px',
-  color: 'var(--color-text)',
-  width: '120px',
-};
-
 export function MfaEnrollment() {
-  const [enrolling, setEnrolling] = useState(false);
-  const [secret, setSecret] = useState<string | null>(null);
-  const [qrUrl, setQrUrl] = useState<string | null>(null);
-  const [backupCodes, setBackupCodes] = useState<string[]>([]);
-  const [code, setCode] = useState('');
-  const [status, setStatus] = useState<'idle' | 'success' | 'error'>('idle');
-  const [errorMsg, setErrorMsg] = useState('');
-  const [copied, setCopied] = useState(false);
+  const [password, setPassword] = useState('')
+  const [enrolment, setEnrolment] = useState<MfaEnrollResponse | null>(null)
+  const [code, setCode] = useState('')
+  const [backupCodes, setBackupCodes] = useState<string[] | null>(null)
+  const [disableCode, setDisableCode] = useState('')
+  const [disabled, setDisabled] = useState(false)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
 
-  const handleEnroll = async () => {
-    setEnrolling(true);
-    setErrorMsg('');
+  const submit = (act: () => Promise<void>) => async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
     try {
-      const res = await mfaEnroll();
-      setSecret(res.secret);
-      setQrUrl(res.qr_code_data_url);
-      setBackupCodes(res.backup_codes);
-    } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : 'Enrollment failed');
+      await act()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong')
+      if (err instanceof ApiError && err.status === 410) setEnrolment(null) // took too long
     } finally {
-      setEnrolling(false);
+      setBusy(false)
     }
-  };
+  }
 
-  const handleVerify = async () => {
-    setErrorMsg('');
-    try {
-      await mfaVerify(code);
-      setStatus('success');
-    } catch (e) {
-      setStatus('error');
-      setErrorMsg(e instanceof Error ? e.message : 'Verification failed');
-    }
-  };
+  const enroll = submit(async () => {
+    setEnrolment(await mfaEnroll(password))
+    setPassword('')
+    setCode('')
+    setDisabled(false)
+  })
+  const verify = submit(async () => {
+    setBackupCodes((await mfaVerify(code)).backup_codes)
+    setEnrolment(null)
+  })
+  const disable = submit(async () => {
+    await mfaDisable(disableCode.trim())
+    setDisableCode('')
+    setDisabled(true)
+  })
 
-  const handleCopy = () => {
-    if (secret) {
-      navigator.clipboard.writeText(secret).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      });
-    }
-  };
+  if (backupCodes) {
+    return (
+      <Section title="Multi-factor authentication">
+        <div role="status" className="form-success">MFA is on. Your other sessions are signed out.</div>
+        <div className="form-panel">
+          <p className="form-warning">
+            These backup codes are shown once. Keep them somewhere safe: without your phone, each
+            of them signs you in one time.
+          </p>
+          <ul data-testid="backup-codes" style={{ columns: 2, maxWidth: 320, listStyle: 'none', padding: 0, margin: '0 0 16px', lineHeight: 2 }}>
+            {backupCodes.map((c) => <li key={c}>{c}</li>)}
+          </ul>
+          <div className="form-row">
+            <CopyButton text={backupCodes.join('\n')} label="Copy codes" />
+            <Button kind="plain" onClick={() => setBackupCodes(null)}>I have saved them</Button>
+          </div>
+        </div>
+      </Section>
+    )
+  }
+
+  if (enrolment) {
+    return (
+      <Section title="Multi-factor authentication">
+        <p>Scan the picture with an authenticator app, or type the key into it. Then enter the code that it shows.</p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 24 }}>
+          <img src={enrolment.qr_code_data_url} alt="MFA QR code" width={200} height={200}
+            style={{ background: '#FFFFFF', padding: 8 }} />
+          <div style={{ flex: '1 1 320px', maxWidth: 480 }}>
+            <div className="form-label">Key</div>
+            <pre data-testid="mfa-secret" className="form-secret">{enrolment.secret}</pre>
+            <CopyButton text={enrolment.secret} label="Copy key" />
+          </div>
+        </div>
+        <form onSubmit={verify} style={{ marginTop: 24 }}>
+          <Field label="6-digit code" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+            inputMode="numeric" autoComplete="one-time-code" maxLength={6} required autoFocus />
+          <ErrorMessage>{error}</ErrorMessage>
+          <div className="form-row">
+            <Button type="submit" disabled={busy || code.length !== 6}>Verify</Button>
+            <Button kind="plain" onClick={() => { setEnrolment(null); setError('') }}>Cancel</Button>
+          </div>
+        </form>
+      </Section>
+    )
+  }
 
   return (
-    <section style={sectionStyle}>
-      <h2 style={titleStyle}>MULTI-FACTOR AUTHENTICATION</h2>
-
-      {!secret && status !== 'success' && (
-        <button style={btnPrimaryStyle} onClick={handleEnroll} disabled={enrolling}>
-          {enrolling ? 'ENROLLING...' : 'BEGIN ENROLLMENT'}
-        </button>
-      )}
-
-      {errorMsg && (
-        <div style={{ color: 'var(--color-alert)', fontSize: '12px', marginTop: '8px' }}>
-          {errorMsg}
+    <Section title="Multi-factor authentication">
+      <p>With MFA, signing in takes your password and a code from an authenticator app.</p>
+      {disabled && <div role="status" className="form-success">MFA is off.</div>}
+      <ErrorMessage>{error}</ErrorMessage>
+      <form onSubmit={enroll} className="form-panel">
+        <Field label="Current password" type="password" autoComplete="current-password" required
+          value={password} onChange={(e) => setPassword(e.target.value)} />
+        <div className="form-row">
+          <Button type="submit" disabled={busy || !password}>Begin enrollment</Button>
         </div>
-      )}
-
-      {secret && status !== 'success' && (
-        <div style={{ marginTop: '16px' }}>
-          {/* 3-column layout: QR | Manual Key | Backup Codes */}
-          <div style={{ display: 'grid', gridTemplateColumns: '200px 1fr 1fr', gap: '24px', alignItems: 'start' }}>
-            {/* QR Code */}
-            <div>
-              <div style={{ fontSize: '11px', color: 'var(--color-muted)', textTransform: 'uppercase', marginBottom: '8px' }}>
-                SCAN QR CODE
-              </div>
-              {qrUrl && (
-                <img
-                  src={qrUrl}
-                  alt="MFA QR Code"
-                  style={{ background: 'var(--color-text)', padding: '8px', width: '180px', height: '180px' }}
-                />
-              )}
-            </div>
-
-            {/* Manual Key */}
-            <div>
-              <div style={{ fontSize: '11px', color: 'var(--color-muted)', textTransform: 'uppercase', marginBottom: '8px' }}>
-                MANUAL ENTRY KEY
-              </div>
-              <code
-                style={{
-                  display: 'block',
-                  fontFamily: 'var(--font-mono)',
-                  fontSize: '12px',
-                  color: 'var(--color-text)',
-                  background: 'var(--color-surface)',
-                  border: 'var(--border-stark)',
-                  padding: '8px',
-                  wordBreak: 'break-all',
-                  marginBottom: '8px',
-                }}
-              >
-                {secret}
-              </code>
-              <button style={btnPrimaryStyle} onClick={handleCopy}>
-                {copied ? 'COPIED' : 'COPY KEY'}
-              </button>
-            </div>
-
-            {/* Backup Codes */}
-            <div>
-              <div
-                style={{
-                  fontSize: '11px',
-                  color: 'var(--color-warning)',
-                  textTransform: 'uppercase',
-                  marginBottom: '8px',
-                  fontWeight: '600',
-                }}
-              >
-                STORE THESE BACKUP CODES
-              </div>
-              <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
-                {backupCodes.map((bc, i) => (
-                  <li
-                    key={i}
-                    style={{
-                      fontFamily: 'var(--font-mono)',
-                      fontSize: '12px',
-                      color: 'var(--color-text)',
-                      lineHeight: '1.8',
-                    }}
-                  >
-                    {bc}
-                  </li>
-                ))}
-              </ul>
-            </div>
+      </form>
+      <details>
+        <summary style={{ minHeight: 44, cursor: 'pointer', fontSize: 13 }}>MFA is on and I want to turn it off</summary>
+        <form onSubmit={disable} className="form-panel">
+          <Field label="Authenticator or backup code" autoComplete="one-time-code" required
+            value={disableCode} onChange={(e) => setDisableCode(e.target.value)} />
+          <div className="form-row">
+            <Button type="submit" kind="danger" disabled={busy || !disableCode.trim()}>Turn off MFA</Button>
           </div>
-
-          {/* Verify */}
-          <div style={{ marginTop: '24px', display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div style={{ fontSize: '12px', color: 'var(--color-muted)', textTransform: 'uppercase' }}>
-              ENTER 6-DIGIT CODE:
-            </div>
-            <input
-              type="text"
-              maxLength={6}
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              style={inputStyle}
-              placeholder="000000"
-            />
-            <button style={btnPrimaryStyle} onClick={handleVerify} disabled={code.length !== 6}>
-              VERIFY
-            </button>
-          </div>
-
-          {status === 'error' && (
-            <div style={{ color: 'var(--color-alert)', fontSize: '12px', marginTop: '8px' }}>
-              {errorMsg || 'Verification failed. Try again.'}
-            </div>
-          )}
-        </div>
-      )}
-
-      {status === 'success' && (
-        <div
-          style={{
-            color: 'var(--color-success)',
-            fontSize: '14px',
-            textTransform: 'uppercase',
-            letterSpacing: '0.08em',
-            marginTop: '16px',
-          }}
-        >
-          MFA ENABLED
-        </div>
-      )}
-    </section>
-  );
+        </form>
+      </details>
+    </Section>
+  )
 }

@@ -10,6 +10,8 @@ type Bindings struct {
 	Quit key.Binding
 	// Help_ toggles the help overlay. Named Help_ to avoid conflict with method.
 	Help_ key.Binding
+	// SignOut ends the session on the server and returns to the login (L).
+	SignOut key.Binding
 	// NextScreen cycles to the next screen (tab).
 	NextScreen key.Binding
 	// PrevScreen cycles to the previous screen (shift+tab).
@@ -39,6 +41,10 @@ func New() Bindings {
 		Help_: key.NewBinding(
 			key.WithKeys("?"),
 			key.WithHelp("?", "toggle help"),
+		),
+		SignOut: key.NewBinding(
+			key.WithKeys("L"),
+			key.WithHelp("L", "sign out"),
 		),
 		NextScreen: key.NewBinding(
 			key.WithKeys("tab"),
@@ -92,6 +98,7 @@ func (b Bindings) Help() []key.Binding {
 	return []key.Binding{
 		b.Quit,
 		b.Help_,
+		b.SignOut,
 		b.NextScreen,
 		b.PrevScreen,
 		b.Screen1,
@@ -115,7 +122,7 @@ type Section struct {
 }
 
 // Sections returns bindings grouped by section for the help overlay.
-// The Global section contains all 13 global bindings. Per-screen sections start
+// The Global section contains all 14 global bindings. Per-screen sections start
 // empty — the view layer populates them from each screen's KeyHelp() at render time.
 // Sections are returned in a fixed order:
 //
@@ -127,6 +134,7 @@ func (b Bindings) Sections() []Section {
 			Bindings: []key.Binding{
 				b.Quit,
 				b.Help_,
+				b.SignOut,
 				b.NextScreen,
 				b.PrevScreen,
 				b.Screen1,

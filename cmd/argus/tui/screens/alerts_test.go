@@ -76,17 +76,6 @@ func TestAlertsModel_ConfirmModal_OtherKeyCancels(t *testing.T) {
 	assert.Empty(t, updated.confirmAlertID)
 }
 
-func TestAlertsModel_ConfirmModal_Resolve_YConfirmsAction(t *testing.T) {
-	m := NewAlertsModel(nil)
-	m.loading = false
-	m.confirmAction = alertsActionResolve
-	m.confirmAlertID = "alrt-002"
-
-	updated, cmd := m.UpdateAlerts(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-	assert.Equal(t, alertsActionNone, updated.confirmAction)
-	require.NotNil(t, cmd)
-}
-
 func TestAlertsModel_AlertActionResult_RemovesAlert(t *testing.T) {
 	m := NewAlertsModel(nil)
 	m.loading = false
@@ -107,7 +96,7 @@ func TestAlertsModel_AlertActionResult_Error(t *testing.T) {
 	m.loading = false
 	msg := AlertActionResultMsg{AlertID: "a1", Action: "ack", Err: assert.AnError}
 	updated, _ := m.UpdateAlerts(msg)
-	assert.NotEmpty(t, updated.err)
+	assert.Contains(t, updated.View(), assert.AnError.Error())
 }
 
 func TestAlertsModel_FilterMode_EnterEscExits(t *testing.T) {

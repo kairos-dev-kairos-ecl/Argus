@@ -1,66 +1,169 @@
 package tui
 
 import (
+	"errors"
+
+	"github.com/argusxdr/argus/cmd/argus/tui/auth"
 	"github.com/argusxdr/argus/cmd/argus/tui/components"
 	"github.com/argusxdr/argus/cmd/argus/tui/screens"
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/bubbles/key"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // Update implements tea.Model. It handles global key events and delegates to
 // the active screen's update method.
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	cmd := m.update(msg)
+	// Any request or the stream can have learned that the session is over
+	if m.current != ScreenLogin && m.authState != m.noSession && !m.authState.IsAuthenticated() {
+		m.authState = m.noSession
+		return m, m.toLogin("Your session has ended. Sign in again.")
+	}
+	return m, cmd
+}
+
+func (m *AppModel) update(msg tea.Msg) tea.Cmd {
+	if marked, ok := msg.(sessionMsg); ok {
+		if marked.session != m.session {
+			return nil
+		}
+		msg = marked.msg
+	}
+
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 		m.statusBar = components.NewStatusBar(msg.Width)
-		// Forward resize to all screens so they can reflow.
-		var cmds []tea.Cmd
-		cmds = append(cmds, m.delegateUpdate(msg))
-		return m, tea.Batch(cmds...)
+		m.resize()
+		return nil
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 
 	case screens.LoginSuccessMsg:
-		// Successful login: populate auth state and switch to Signals.
-		m.authState = msg.State
-		// Re-create role-gated screens now that we know the role.
-		role := m.authState.Role()
-		m.usersScreen = screens.NewUsersModel(m.apiClient, role)
-		m.auditScreen = screens.NewAuditModel(m.apiClient, role)
-		m.current = ScreenSignals
-		// Kick off init for the signals screen (initial data fetch + WS).
-		return m, m.signalsScreen.Init()
+		return m.startSession(msg.State)
+
+	case signedOutMsg:
+		m.signedOut(msg.err)
+		return nil
+
+	case screens.EditRuleMsg:
+		return m.editRule(msg.Editor)
 
 	case screens.SignalOpenTraceMsg:
 		// Signals screen emitted this — switch to trace screen and load the trace.
 		var cmd tea.Cmd
 		m.traceScreen, cmd = m.traceScreen.SetTrace(msg.TraceID)
 		m.current = ScreenTrace
-		return m, cmd
+		return m.inSession(cmd)
 
 	case screens.TraceGoBackMsg:
 		// Trace screen navigated back — return to signals.
 		m.current = ScreenSignals
-		return m, nil
+		return nil
 	}
 
-	// Delegate to the active screen.
-	return m, m.delegateUpdate(msg)
+	return m.delegateTo(m.receiver(msg), msg)
+}
+
+// receiver returns the screen that has asked for msg, which need not be the one that
+// is shown by now.
+func (m *AppModel) receiver(msg tea.Msg) Screen {
+	switch msg.(type) {
+	case screens.SignalLoadedMsg, screens.SignalStreamMsg:
+		return ScreenSignals
+	case screens.TraceLoadedMsg:
+		return ScreenTrace
+	case screens.AlertsLoadedMsg, screens.AlertActionResultMsg:
+		return ScreenAlerts
+	case screens.UsersLoadedMsg, screens.UserActionResultMsg:
+		return ScreenUsers
+	case screens.AuditLoadedMsg:
+		return ScreenAudit
+	}
+	if screens.ForRules(msg) {
+		return ScreenRules
+	}
+	return m.current
+}
+
+// editRule hands the terminal over to the editor. Not through inSession: Bubbletea
+// has to see the message of tea.Exec itself.
+func (m *AppModel) editRule(editor *screens.RuleEditor) tea.Cmd {
+	if m.current != ScreenRules || m.quitConfirm {
+		// The user is doing something else by now, and what they type is not for the editor
+		return m.delegateTo(ScreenRules, editor.Done(errors.New("you left the rules before the editor could open")))
+	}
+	session := m.session
+	return tea.Exec(editor, func(err error) tea.Msg { return sessionMsg{session, editor.Done(err)} })
+}
+
+// resize tells every screen the size of the window.
+func (m *AppModel) resize() {
+	if m.width == 0 {
+		return
+	}
+	size := tea.WindowSizeMsg{Width: m.width, Height: m.height}
+	m.delegateTo(ScreenLogin, size)
+	for _, screen := range operatorScreens {
+		m.delegateTo(screen, size)
+	}
+}
+
+// show switches to a screen and loads its data.
+func (m *AppModel) show(screen Screen) tea.Cmd {
+	m.current = screen
+	var load tea.Cmd
+	switch screen {
+	case ScreenSignals:
+		load = m.signalsScreen.Init()
+	case ScreenTrace:
+		load = m.traceScreen.Init()
+	case ScreenAlerts:
+		load = m.alertsScreen.Init()
+	case ScreenRules:
+		load = m.rulesScreen.Init()
+	case ScreenUsers:
+		load = m.usersScreen.Init()
+	case ScreenAudit:
+		load = m.auditScreen.Init()
+	}
+	return m.inSession(load)
+}
+
+// capturesKeys reports whether the active screen needs every key, such as for text.
+func (m *AppModel) capturesKeys() bool {
+	switch m.current {
+	case ScreenSignals:
+		return m.signalsScreen.CapturesKeys()
+	case ScreenAlerts:
+		return m.alertsScreen.CapturesKeys()
+	case ScreenRules:
+		return m.rulesScreen.CapturesKeys()
+	case ScreenUsers:
+		return m.usersScreen.CapturesKeys()
+	case ScreenAudit:
+		return m.auditScreen.CapturesKeys()
+	}
+	return false
 }
 
 // handleKey dispatches global key events before delegating to the active screen.
-func (m *AppModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// ctrl+c quits immediately from any screen.
+func (m *AppModel) handleKey(msg tea.KeyMsg) tea.Cmd {
+	// ctrl+c quits immediately from any screen. EndSession comes after.
 	if key.Matches(msg, m.keys.Quit) {
-		return m, tea.Quit
+		return tea.Quit
 	}
 
 	// On the login screen: only ctrl+c is global; all other keys go to the form.
 	if m.current == ScreenLogin {
-		return m, m.delegateUpdate(msg)
+		// Not during a login: this could end the session that it starts
+		if msg.Type == tea.KeyCtrlR && m.unended && !m.loginScreen.Busy() {
+			m.loginScreen = m.loginScreen.WithNotice("Signing out…")
+			return m.logout(auth.NewAuthState()) // the cookie is enough
+		}
+		return m.delegateTo(m.current, msg)
 	}
 
 	// --- Operator screen global keys ---
@@ -69,110 +172,87 @@ func (m *AppModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.quitConfirm {
 		switch msg.String() {
 		case "y", "Y":
-			return m, tea.Quit
+			return tea.Quit
 		default:
 			m.quitConfirm = false
-			return m, nil
+			return nil
 		}
+	}
+
+	if !m.helpVisible && m.capturesKeys() {
+		return m.delegateTo(m.current, msg)
 	}
 
 	// ? — toggle help overlay.
 	if key.Matches(msg, m.keys.Help_) {
 		m.helpVisible = !m.helpVisible
-		return m, nil
+		return nil
 	}
 
 	// Esc — close help or pass through.
 	if key.Matches(msg, m.keys.Back) {
 		if m.helpVisible {
 			m.helpVisible = false
-			return m, nil
+			return nil
 		}
-		return m, m.delegateUpdate(msg)
+		return m.delegateTo(m.current, msg)
 	}
 
-	// q — quit with confirmation (only on operator screens, not textinput-focused).
+	// q — quit with confirmation.
 	if msg.String() == "q" {
 		m.quitConfirm = true
-		return m, nil
+		return nil
 	}
+
+	switch {
+	case key.Matches(msg, m.keys.SignOut):
+		return m.signOut()
 
 	// Number keys 1–6 switch screens directly.
-	switch {
 	case key.Matches(msg, m.keys.Screen1):
-		m.current = ScreenSignals
-		return m, nil
+		return m.show(ScreenSignals)
 	case key.Matches(msg, m.keys.Screen2):
-		m.current = ScreenTrace
-		return m, nil
+		return m.show(ScreenTrace)
 	case key.Matches(msg, m.keys.Screen3):
-		m.current = ScreenAlerts
-		return m, nil
+		return m.show(ScreenAlerts)
 	case key.Matches(msg, m.keys.Screen4):
-		m.current = ScreenRules
-		return m, nil
+		return m.show(ScreenRules)
 	case key.Matches(msg, m.keys.Screen5):
-		m.current = ScreenUsers
-		return m, nil
+		return m.show(ScreenUsers)
 	case key.Matches(msg, m.keys.Screen6):
-		m.current = ScreenAudit
-		return m, nil
-	}
+		return m.show(ScreenAudit)
 
 	// Tab / Shift+Tab — cycle screens.
-	if key.Matches(msg, m.keys.NextScreen) {
-		m.current = nextScreen(m.current)
-		return m, nil
-	}
-	if key.Matches(msg, m.keys.PrevScreen) {
-		m.current = prevScreen(m.current)
-		return m, nil
+	case key.Matches(msg, m.keys.NextScreen):
+		return m.show(nextScreen(m.current))
+	case key.Matches(msg, m.keys.PrevScreen):
+		return m.show(prevScreen(m.current))
 	}
 
-	return m, m.delegateUpdate(msg)
+	return m.delegateTo(m.current, msg)
 }
 
-// delegateUpdate sends the message to the currently active screen and stores
-// the updated screen model back in the AppModel.
-func (m *AppModel) delegateUpdate(msg tea.Msg) tea.Cmd {
-	switch m.current {
+// delegateTo sends the message to a screen and stores the updated screen model back
+// in the AppModel.
+func (m *AppModel) delegateTo(screen Screen, msg tea.Msg) (cmd tea.Cmd) {
+	switch screen {
 	case ScreenLogin:
-		updated, cmd := m.loginScreen.UpdateLogin(msg)
-		m.loginScreen = updated
-		return cmd
-
+		m.loginScreen, cmd = m.loginScreen.UpdateLogin(msg)
+		return cmd // no session yet
 	case ScreenSignals:
-		updated, cmd := m.signalsScreen.UpdateSignals(msg)
-		m.signalsScreen = updated
-		return cmd
-
+		m.signalsScreen, cmd = m.signalsScreen.UpdateSignals(msg)
 	case ScreenTrace:
-		updated, cmd := m.traceScreen.UpdateTrace(msg)
-		m.traceScreen = updated
-		return cmd
-
+		m.traceScreen, cmd = m.traceScreen.UpdateTrace(msg)
 	case ScreenAlerts:
-		updated, cmd := m.alertsScreen.UpdateAlerts(msg)
-		m.alertsScreen = updated
-		return cmd
-
+		m.alertsScreen, cmd = m.alertsScreen.UpdateAlerts(msg)
 	case ScreenRules:
-		updated, cmd := m.rulesScreen.UpdateRules(msg)
-		m.rulesScreen = updated
-		return cmd
-
+		m.rulesScreen, cmd = m.rulesScreen.UpdateRules(msg)
 	case ScreenUsers:
-		updated, cmd := m.usersScreen.UpdateUsers(msg)
-		m.usersScreen = updated
-		return cmd
-
+		m.usersScreen, cmd = m.usersScreen.UpdateUsers(msg)
 	case ScreenAudit:
-		updated, cmd := m.auditScreen.UpdateAudit(msg)
-		m.auditScreen = updated
-		return cmd
+		m.auditScreen, cmd = m.auditScreen.UpdateAudit(msg)
 	}
-
-	return nil
+	return m.inSession(cmd)
 }
 
 // nextScreen cycles to the next operator screen (wraps around).

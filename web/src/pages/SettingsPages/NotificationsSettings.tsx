@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import axios from 'axios'
+import { apiClient } from '../../lib/axios-client'
 
 interface NotificationConfig {
   slack_enabled: boolean
@@ -34,12 +34,12 @@ export const NotificationsSettings: React.FC = () => {
   const handleTest = async (service: string) => {
     setTestingService(service)
     try {
-      await axios.post(`/api/v1/settings/notifications/test/${service}`, config)
+      await apiClient.post(`/settings/notifications/test/${service}`, config)
       setTestResult({ success: true, message: `${service} notification sent successfully` })
     } catch (error: any) {
       setTestResult({
         success: false,
-        message: error.response?.data?.error || `Failed to send ${service} notification`,
+        message: error.message || `Failed to send ${service} notification`,
       })
     } finally {
       setTestingService(null)
@@ -49,7 +49,7 @@ export const NotificationsSettings: React.FC = () => {
   const handleSave = async () => {
     setIsSaving(true)
     try {
-      await axios.post('/api/v1/settings/notifications', config)
+      await apiClient.post('/settings/notifications', config)
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
     } catch (error) {

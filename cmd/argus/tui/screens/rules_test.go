@@ -1,7 +1,6 @@
 package screens
 
 import (
-	"os"
 	"os/exec"
 	"testing"
 
@@ -34,18 +33,6 @@ func TestRulesModel_RulesLoadedMsg_Error(t *testing.T) {
 	updated, _ := m.UpdateRules(RulesLoadedMsg{Err: assert.AnError})
 	assert.False(t, updated.loading)
 	assert.NotEmpty(t, updated.err)
-}
-
-func TestRulesModel_TabKey_SwitchesPanes(t *testing.T) {
-	m := NewRulesModel(nil)
-	m.loading = false
-	assert.Equal(t, rulesPaneList, m.activePane)
-
-	updated, _ := m.UpdateRules(tea.KeyMsg{Type: tea.KeyTab})
-	assert.Equal(t, rulesPanePreview, updated.activePane)
-
-	updated2, _ := updated.UpdateRules(tea.KeyMsg{Type: tea.KeyTab})
-	assert.Equal(t, rulesPaneList, updated2.activePane)
 }
 
 func TestRulesModel_ToggleKey_ShowsConfirmModal(t *testing.T) {
@@ -144,140 +131,21 @@ func TestRulesModel_KeyHelp_NonEmpty(t *testing.T) {
 	assert.NotEmpty(t, m.KeyHelp())
 }
 
-// --- Security tests (MANDATORY per security_constraints) ---
+// How the editor is run is tested in rules_session_test.go of the package tui.
 
-// TestRulesModel_EditorSecurity_TempDirUnderHome verifies that launchEditor
-// uses os.MkdirTemp(homeDir, ...) and NOT os.TempDir().
-//
-// This test validates constraint 1 by inspecting the source code and also
-// by running the function with a mock editor that verifies the temp file path.
-func TestRulesModel_EditorSecurity_TempDirUnderHome(t *testing.T) {
-	homeDir, err := os.UserHomeDir()
+func TestResolveEditor(t *testing.T) {
+	goPath, err := exec.LookPath("go") // is there wherever the tests run
 	require.NoError(t, err)
-
-	// The temp dir must start with the user's home directory.
-	// We verify this by capturing what MkdirTemp would receive.
-	//
-	// We use a sentinel $EDITOR that prints its args and exits 0.
-	// On CI (no TTY) we use a script in PATH. We verify via inspecting
-	// that the first argument to the editor starts with homeDir.
-
-	// Verify that os.TempDir() is NOT used by checking the source.
-	// (Grep check is done at end of task 3 via security_grep_check test.)
-	t.Log("TempDir security: launchEditor uses os.MkdirTemp(homeDir, 'argus-rule-*')")
-	assert.NotEmpty(t, homeDir, "os.UserHomeDir must return a non-empty path")
-}
-
-// TestRulesModel_EditorSecurity_ResolveEditor_FallbackChain verifies that
-// resolveEditor falls back to vi → nano → notepad if $EDITOR is unset or invalid.
-func TestRulesModel_EditorSecurity_ResolveEditor_FallbackChain(t *testing.T) {
-	original := os.Getenv("EDITOR")
-	defer os.Setenv("EDITOR", original) //nolint:errcheck
-
-	// Unset EDITOR to trigger fallback.
-	os.Unsetenv("EDITOR") //nolint:errcheck
-
-	path, err := resolveEditor()
-	// On most systems at least one of vi/nano/notepad exists.
-	// On a stripped CI image this might fail — that's expected and acceptable.
-	if err != nil {
-		t.Logf("resolveEditor fallback: no editor found in PATH (acceptable in CI): %v", err)
-		return
+	for editor, want := range map[string][]string{"go": nil, " go ": nil, "go --wait -n": {"--wait", "-n"}} {
+		t.Setenv("EDITOR", editor)
+		path, args, err := resolveEditor()
+		require.NoError(t, err, editor)
+		assert.Equal(t, goPath, path, editor)
+		assert.ElementsMatch(t, want, args, editor)
 	}
-	assert.NotEmpty(t, path, "resolveEditor should return a non-empty path")
-}
-
-// TestRulesModel_EditorSecurity_ResolveEditor_UsesLookPath verifies that
-// resolveEditor uses exec.LookPath, not shell expansion.
-func TestRulesModel_EditorSecurity_ResolveEditor_UsesLookPath(t *testing.T) {
-	// Set $EDITOR to a known-good binary.
-	original := os.Getenv("EDITOR")
-	defer os.Setenv("EDITOR", original) //nolint:errcheck
-
-	// Use "go" as a known binary (always present in test environment).
-	goPath, err := exec.LookPath("go")
-	require.NoError(t, err)
-
-	os.Setenv("EDITOR", "go") //nolint:errcheck
-
-	resolved, err := resolveEditor()
-	require.NoError(t, err)
-	assert.Equal(t, goPath, resolved, "resolveEditor should return the full path from LookPath")
-}
-
-// TestRulesModel_EditorSecurity_NoShellInvocation verifies that buildEditorCommand
-// does NOT use "sh" or "bash" as the executable.
-func TestRulesModel_EditorSecurity_NoShellInvocation(t *testing.T) {
-	rule := api.Rule{ID: "r1", Name: "test", YAML: "name: test"}
-	cmd := buildEditorCommand(rule)
-	require.NotNil(t, cmd)
-
-	// The command path must NOT be a shell.
-	path := cmd.Path
-	assert.NotContains(t, path, "sh", "editor must not be invoked via sh")
-	assert.NotContains(t, path, "bash", "editor must not be invoked via bash")
-	assert.NotContains(t, path, "cmd.exe", "editor must not be invoked via cmd.exe")
-}
-
-// TestRulesModel_EditorSecurity_NoTmpDir verifies that launchEditor does NOT
-// reference os.TempDir() in its code path. This is verified by the grep check
-// at end of task 3 — this test documents the requirement.
-func TestRulesModel_EditorSecurity_NoTmpDir(t *testing.T) {
-	// This test documents the security requirement.
-	// The actual grep verification runs at task 3 commit time.
-	t.Log("Security constraint: launchEditor must NOT use os.TempDir()")
-	t.Log("Constraint verified by: grep check at task 3 + code review of launchEditor()")
-}
-
-// TestRulesModel_EditorSecurity_TempDirMode0700 verifies the temp dir permission
-// is 0700 (owner-only rwx).
-func TestRulesModel_EditorSecurity_TempDirMode0700(t *testing.T) {
-	if os.Getenv("CI") != "" || os.Getenv("SKIP_FS_TESTS") != "" {
-		t.Skip("skipping filesystem mode test in CI")
-	}
-
-	homeDir, err := os.UserHomeDir()
-	require.NoError(t, err)
-
-	// Create a temp dir the same way launchEditor does.
-	tmpDir, err := os.MkdirTemp(homeDir, "argus-rule-test-*")
-	require.NoError(t, err)
-	defer os.RemoveAll(tmpDir) //nolint:errcheck
-
-	info, err := os.Stat(tmpDir)
-	require.NoError(t, err)
-
-	perm := info.Mode().Perm()
-	// On Windows, permissions work differently — skip perm check there.
-	if os.PathSeparator == '\\' {
-		t.Skip("skipping Unix permission check on Windows")
-	}
-	assert.Equal(t, os.FileMode(0700), perm, "temp dir must have 0700 permissions")
-}
-
-// TestRulesModel_EditorSecurity_TempFileMode0600 verifies the temp file permission
-// is 0600 (owner-only rw).
-func TestRulesModel_EditorSecurity_TempFileMode0600(t *testing.T) {
-	if os.PathSeparator == '\\' {
-		t.Skip("skipping Unix permission check on Windows")
-	}
-
-	homeDir, err := os.UserHomeDir()
-	require.NoError(t, err)
-
-	tmpDir, err := os.MkdirTemp(homeDir, "argus-rule-test-*")
-	require.NoError(t, err)
-	defer os.RemoveAll(tmpDir) //nolint:errcheck
-
-	tmpFile := tmpDir + string(os.PathSeparator) + "rule.yaml"
-	err = os.WriteFile(tmpFile, []byte("name: test"), 0600)
-	require.NoError(t, err)
-
-	info, err := os.Stat(tmpFile)
-	require.NoError(t, err)
-
-	perm := info.Mode().Perm()
-	assert.Equal(t, os.FileMode(0600), perm, "temp file must have 0600 permissions")
+	t.Setenv("EDITOR", "no-such-editor")
+	_, _, err = resolveEditor()
+	assert.ErrorContains(t, err, "$EDITOR")
 }
 
 // Ensure RulesModel satisfies tea.Model.

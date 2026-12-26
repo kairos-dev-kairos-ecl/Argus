@@ -96,7 +96,7 @@ async def test_client_fail_open_on_connection_error():
 
         async with ArgusClient() as client:
             # Should not raise, should fail open
-            success = await client.emit_signal(
+            success = await client.emit_signal_json(
                 layer=Layer.L5_OUTPUT_DECODING,
                 category="inference.completion",
             )

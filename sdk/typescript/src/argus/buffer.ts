@@ -3,6 +3,17 @@
  */
 
 import { ArgusSignal, BufferStats } from './types';
+import { uniqueTimestamp } from './signal-builder';
+
+/** The error itself can have a request in it, and so an API key. */
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/** How many of count signals an emit function took. Without a number it is all. */
+function numberTaken(result: unknown, count: number): number {
+  return typeof result === 'number' && result >= 0 ? Math.min(result, count) : count;
+}
 
 export class SignalBuffer {
   private buffer: ArgusSignal[] = [];
@@ -14,6 +25,7 @@ export class SignalBuffer {
     totalDropped: 0,
     bufferSize: 0,
   };
+  private flushing = false;
   private flushInterval: NodeJS.Timeout | null = null;
 
   constructor(maxSize: number = 100, flushIntervalSeconds: number = 1.0) {
@@ -38,36 +50,41 @@ export class SignalBuffer {
   }
 
   /**
-   * Flush buffered signals
+   * Flush buffered signals. If emitFn gives a number, as ArgusClient.sendSignals does,
+   * that is how many it took. It has dropped the others, and they are counted as dropped
    */
-  async flush(emitFn: (signals: ArgusSignal[]) => Promise<void>): Promise<number> {
-    if (this.buffer.length === 0) {
+  async flush(emitFn: (signals: ArgusSignal[]) => Promise<unknown>): Promise<number> {
+    if (this.buffer.length === 0 || this.flushing) {
       return 0;
     }
 
-    const signals = this.buffer.splice(0, this.buffer.length);
-
+    // They stay in the buffer until they are sent, so that it never has more than maxSize
+    const signals = [...this.buffer];
+    this.flushing = true;
     try {
-      await emitFn(signals);
+      const taken = numberTaken(await emitFn(signals), signals.length);
+      this.buffer.splice(0, signals.length);
+      this.dropCounter += signals.length - taken;
+      this.stats.totalDropped += signals.length - taken;
       this.stats.lastFlush = Date.now();
-      return signals.length;
+      return taken;
     } catch (error) {
-      // Re-add signals on failure (fail-open)
-      this.buffer.unshift(...signals);
-      console.error('Failed to flush signals:', error);
+      console.error(`Failed to flush signals, they are kept: ${errorName(error)}`);
       return 0;
+    } finally {
+      this.flushing = false;
     }
   }
 
   /**
    * Start automatic flush task
    */
-  async startAutoFlush(emitFn: (signals: ArgusSignal[]) => Promise<void>): Promise<void> {
+  async startAutoFlush(emitFn: (signals: ArgusSignal[]) => Promise<unknown>): Promise<void> {
     this.flushInterval = setInterval(async () => {
       try {
         await this.flush(emitFn);
       } catch (error) {
-        console.error('Error in auto flush:', error);
+        console.error(`Error in auto flush: ${errorName(error)}`);
       }
     }, this.flushIntervalSeconds * 1000);
   }
@@ -105,7 +122,7 @@ export class SignalBuffer {
    * Emit a drop counter signal
    */
   async emitDropCounterSignal(
-    emitFn: (signals: ArgusSignal[]) => Promise<void>,
+    emitFn: (signals: ArgusSignal[]) => Promise<unknown>,
     appId: string,
     appVersion: string,
     sdkVersion: string,
@@ -116,6 +133,7 @@ export class SignalBuffer {
       return;
     }
 
+    const dropped = this.dropCounter;
     const signal: ArgusSignal = {
       signal_id: this.generateULID(),
       trace_id: `drop-counter-${Date.now()}`,
@@ -123,7 +141,7 @@ export class SignalBuffer {
       layer: 10, // L10_APPLICATION
       category: 'sdk.drop_counter',
       severity: 4, // HIGH
-      timestamp: new Date().toISOString(),
+      timestamp: uniqueTimestamp(),
       duration_ms: 0,
       source: {
         app_id: appId,
@@ -133,15 +151,15 @@ export class SignalBuffer {
         instance_id: instanceId,
       },
       context: {
-        dropped_signals: this.dropCounter,
+        dropped_signals: dropped,
       },
     };
 
     try {
-      await emitFn([signal]);
-      this.dropCounter = 0; // Reset after successful emit
+      // More can have been dropped meanwhile
+      if (numberTaken(await emitFn([signal]), 1) === 1) this.dropCounter -= dropped;
     } catch (error) {
-      console.error('Failed to emit drop counter signal:', error);
+      console.error(`Failed to emit drop counter signal: ${errorName(error)}`);
     }
   }
 

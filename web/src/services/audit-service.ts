@@ -1,5 +1,4 @@
-import { useAuthStore } from '../stores/auth';
-import { getCsrfToken } from './csrf';
+import { request } from './http';
 
 export interface AuditEntry {
   id: string;
@@ -32,18 +31,5 @@ export async function fetchAuditEntries(
   if (filters.ip) params.set('ip', filters.ip);
   if (filters.layer != null) params.set('layer', String(filters.layer));
 
-  const token = useAuthStore.getState().token;
-  const headers: Record<string, string> = {};
-  if (token) headers['Authorization'] = `Bearer ${token}`;
-  const csrf = getCsrfToken();
-  if (csrf) headers['X-CSRF-Token'] = csrf;
-
-  const res = await fetch(`/api/v1/audit?${params.toString()}`, {
-    method: 'GET',
-    credentials: 'include',
-    headers,
-  });
-
-  if (!res.ok) throw new Error(`Audit fetch failed: ${res.status}`);
-  return res.json();
+  return request(`/api/v1/audit?${params.toString()}`);
 }

@@ -44,17 +44,17 @@ const (
 // L5=#A855F7 (purple), L6=#3B82F6 (blue), L7=#06B6D4 (cyan), L8=#14B8A6 (teal),
 // L9=#EC4899 (pink), L10=#F43F5E (rose).
 var layerColors = [11]string{
-	"",         // index 0 unused
-	"#EF4444",  // L1
-	"#F97316",  // L2
-	"#EAB308",  // L3
-	"#22C55E",  // L4
-	"#A855F7",  // L5
-	"#3B82F6",  // L6
-	"#06B6D4",  // L7
-	"#14B8A6",  // L8
-	"#EC4899",  // L9
-	"#F43F5E",  // L10
+	"",        // index 0 unused
+	"#EF4444", // L1
+	"#F97316", // L2
+	"#EAB308", // L3
+	"#22C55E", // L4
+	"#A855F7", // L5
+	"#3B82F6", // L6
+	"#06B6D4", // L7
+	"#14B8A6", // L8
+	"#EC4899", // L9
+	"#F43F5E", // L10
 }
 
 // Exported Lipgloss style values — initialized once in init().

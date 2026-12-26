@@ -3,15 +3,17 @@
 // Cross-screen contract: Enter=open, Esc=back, /=filter, r=refresh, ?=help (global), q=quit (global)
 //
 // Local bindings:
-//   a        — acknowledge selected alert
-//   r        — resolve selected alert [DEVIATION: contract has r=refresh; alerts uses r=resolve
-//              as the primary operator action. Capital-R refresh removed in Phase 4 to eliminate conflict.]
-//   /        — open search filter
+//
+//	a        — acknowledge selected alert
+//	r        — refresh (compliant: r=refresh)
+//	           The server cannot resolve an alert, only acknowledge it.
+//	/        — open search filter
 package screens
 
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/argusxdr/argus/cmd/argus/tui/api"
@@ -30,20 +32,19 @@ type AlertsLoadedMsg struct {
 	Err    error
 }
 
-// AlertActionResultMsg carries the result of an ack/resolve API call.
+// AlertActionResultMsg carries the result of an acknowledge API call.
 type AlertActionResultMsg struct {
 	AlertID string
-	Action  string // "ack" | "resolve"
+	Action  string // "ack"
 	Err     error
 }
 
-// alertsAction is which destructive action is pending confirmation.
+// alertsAction is which action is pending confirmation.
 type alertsAction int
 
 const (
-	alertsActionNone    alertsAction = iota
-	alertsActionAck                  // ack alert
-	alertsActionResolve              // resolve alert
+	alertsActionNone alertsAction = iota
+	alertsActionAck
 )
 
 var alertTableColumns = []table.Column{
@@ -63,21 +64,23 @@ var alertTableColumns = []table.Column{
 //	│ ID         SEV   CREATED       APP          SUMMARY     STATUS   │
 //	│ alrt_001   CRIT  10:30:22      qwen-prod    …           open     │
 //	└───────────────────────────────────────────────────────────────────┘
-//	 [enter] details  [a] ack  [r] resolve  [/] search  [?] help
+//	 [enter] details  [a] ack  [r] refresh  [/] search  [?] help
 type AlertsModel struct {
-	apiClient   *api.Client
-	alerts      []api.Alert
-	filtered    []api.Alert // after filter applied
-	table       components.Table
-	filter      textinput.Model
-	filterMode  bool
-	loading     bool
-	spinner     spinner.Model
-	err         string
+	apiClient     *api.Client
+	alerts        []api.Alert
+	filtered      []api.Alert // after filter applied
+	table         components.Table
+	filter        textinput.Model
+	filterMode    bool
+	loading       bool
+	spinner       spinner.Model
+	err           string
+	statusMsg     string // result of the last action
+	width, height int    // of the window
 	// Confirm modal state.
-	confirmAction alertsAction
+	confirmAction  alertsAction
 	confirmAlertID string
-	confirmModal  components.Modal
+	confirmModal   components.Modal
 }
 
 // NewAlertsModel creates the alerts screen.
@@ -126,20 +129,14 @@ func (m AlertsModel) ackAlert(alertID string) tea.Cmd {
 	}
 	client := m.apiClient
 	return func() tea.Msg {
-		err := client.Post(context.Background(), fmt.Sprintf("/api/v1/alerts/%s/ack", alertID), nil, nil)
+		err := client.Post(context.Background(), "/api/v1/alerts/"+url.PathEscape(alertID)+"/acknowledge", nil, nil)
 		return AlertActionResultMsg{AlertID: alertID, Action: "ack", Err: err}
 	}
 }
 
-func (m AlertsModel) resolveAlert(alertID string) tea.Cmd {
-	if m.apiClient == nil {
-		return func() tea.Msg { return AlertActionResultMsg{AlertID: alertID, Action: "resolve"} }
-	}
-	client := m.apiClient
-	return func() tea.Msg {
-		err := client.Post(context.Background(), fmt.Sprintf("/api/v1/alerts/%s/resolve", alertID), nil, nil)
-		return AlertActionResultMsg{AlertID: alertID, Action: "resolve", Err: err}
-	}
+// CapturesKeys reports whether every key goes to a text field or a question.
+func (m AlertsModel) CapturesKeys() bool {
+	return m.filterMode || m.confirmAction != alertsActionNone
 }
 
 // Update implements tea.Model.
@@ -150,7 +147,17 @@ func (m AlertsModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // UpdateAlerts is the type-safe update method.
 func (m AlertsModel) UpdateAlerts(msg tea.Msg) (AlertsModel, tea.Cmd) {
+	m, cmd := m.update(msg)
+	fitTable(&m.table, m.height, m.top(), m.bottom())
+	return m, cmd
+}
+
+func (m AlertsModel) update(msg tea.Msg) (AlertsModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		return m, nil
+
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
@@ -162,20 +169,21 @@ func (m AlertsModel) UpdateAlerts(msg tea.Msg) (AlertsModel, tea.Cmd) {
 			m.err = msg.Err.Error()
 			return m, nil
 		}
+		m.err = ""
 		m.alerts = msg.Alerts
 		m.filtered = m.applyFilter()
-		m.table = components.NewTable(alertTableColumns, m.buildRows())
+		m.table.SetRows(m.buildRows())
 		return m, nil
 
 	case AlertActionResultMsg:
 		if msg.Err != nil {
-			m.err = msg.Err.Error()
+			m.statusMsg = "Not acknowledged: " + msg.Err.Error()
 			return m, nil
 		}
-		// Optimistic remove from list on ack/resolve.
+		m.statusMsg = "Alert acknowledged"
 		m.alerts = removeAlert(m.alerts, msg.AlertID)
 		m.filtered = m.applyFilter()
-		m.table = components.NewTable(alertTableColumns, m.buildRows())
+		m.table.SetRows(m.buildRows())
 		return m, nil
 
 	case tea.KeyMsg:
@@ -186,7 +194,7 @@ func (m AlertsModel) UpdateAlerts(msg tea.Msg) (AlertsModel, tea.Cmd) {
 		var cmd tea.Cmd
 		m.filter, cmd = m.filter.Update(msg)
 		m.filtered = m.applyFilter()
-		m.table = components.NewTable(alertTableColumns, m.buildRows())
+		m.table.SetRows(m.buildRows())
 		return m, cmd
 	}
 
@@ -200,14 +208,10 @@ func (m AlertsModel) handleKey(msg tea.KeyMsg) (AlertsModel, tea.Cmd) {
 	if m.confirmAction != alertsActionNone {
 		switch msg.String() {
 		case "y", "Y":
-			action := m.confirmAction
 			alertID := m.confirmAlertID
 			m.confirmAction = alertsActionNone
 			m.confirmAlertID = ""
-			if action == alertsActionAck {
-				return m, m.ackAlert(alertID)
-			}
-			return m, m.resolveAlert(alertID)
+			return m, m.ackAlert(alertID)
 		default:
 			m.confirmAction = alertsActionNone
 			m.confirmAlertID = ""
@@ -225,7 +229,7 @@ func (m AlertsModel) handleKey(msg tea.KeyMsg) (AlertsModel, tea.Cmd) {
 		var cmd tea.Cmd
 		m.filter, cmd = m.filter.Update(msg)
 		m.filtered = m.applyFilter()
-		m.table = components.NewTable(alertTableColumns, m.buildRows())
+		m.table.SetRows(m.buildRows())
 		return m, cmd
 	}
 
@@ -246,17 +250,9 @@ func (m AlertsModel) handleKey(msg tea.KeyMsg) (AlertsModel, tea.Cmd) {
 		return m, nil
 
 	case "r":
-		id := m.selectedAlertID()
-		if id != "" {
-			m.confirmAction = alertsActionResolve
-			m.confirmAlertID = id
-			m.confirmModal = components.NewModal(50, 7, "Resolve Alert",
-				fmt.Sprintf("Resolve alert %s?\n\n[y] confirm  [any] cancel", shortID(id)))
-		}
-		return m, nil
-
-	// Note: capital 'R' for refresh was removed in Phase 4 (key conflict with r=resolve).
-	// Use the global 'r' key behaviour (documented in keys/bindings.go) or press '/' to filter.
+		m.loading = true
+		m.err, m.statusMsg = "", ""
+		return m, tea.Batch(m.fetchAlerts(), m.spinner.Tick)
 	}
 
 	t, cmd := m.table.Update(msg)
@@ -320,50 +316,34 @@ func criticalCount(alerts []api.Alert) int {
 	return count
 }
 
+// top returns what is above the table.
+func (m AlertsModel) top() string {
+	top := theme.Emphasis.Render("Alerts") + "  " +
+		theme.Muted.Render(fmt.Sprintf("%d open · %d critical", len(m.alerts), criticalCount(m.alerts))) + "\n\n"
+	if !m.loading && m.err == "" && (m.filterMode || m.filter.Value() != "") {
+		top += theme.Muted.Render("search: ") + m.filter.View() + "\n\n"
+	}
+	return top
+}
+
+// bottom returns what is below the table.
+func (m AlertsModel) bottom() string {
+	return statusText(m.statusMsg, m.width) + theme.Muted.Render("[a] ack  [r] refresh  [/] search  [?] help")
+}
+
 // View renders the alerts screen.
 func (m AlertsModel) View() string {
-	var sb strings.Builder
-
-	crit := criticalCount(m.alerts)
-	header := theme.Emphasis.Render("Alerts") + "  " +
-		theme.Muted.Render(fmt.Sprintf("%d open · %d critical", len(m.alerts), crit))
-	sb.WriteString(header)
-	sb.WriteString("\n\n")
-
-	if m.loading {
-		sb.WriteString(m.spinner.View() + " loading…")
-		return theme.Panel.Render(sb.String())
+	switch {
+	case m.loading:
+		return theme.Panel.Render(m.top() + m.spinner.View() + " loading…")
+	case m.err != "":
+		return theme.Panel.Render(m.top() + errorText(m.err, m.width) + "\n" + theme.Muted.Render("[r] retry"))
+	case len(m.filtered) == 0:
+		return theme.Panel.Render(m.top() + statusText(m.statusMsg, m.width-4) + theme.Subtle.Render("No alerts — all clear"))
+	case m.confirmAction != alertsActionNone:
+		return m.confirmModal.Render(m.table.View())
 	}
-
-	if m.err != "" {
-		sb.WriteString(theme.ErrorText.Render("Error: " + m.err))
-		sb.WriteString("\n")
-		sb.WriteString(theme.Muted.Render("[R] retry"))
-		return theme.Panel.Render(sb.String())
-	}
-
-	if m.filterMode || m.filter.Value() != "" {
-		sb.WriteString(theme.Muted.Render("search: ") + m.filter.View())
-		sb.WriteString("\n\n")
-	}
-
-	if len(m.filtered) == 0 {
-		sb.WriteString(theme.Subtle.Render("No alerts — all clear"))
-		return theme.Panel.Render(sb.String())
-	}
-
-	tableView := m.table.View()
-
-	// Render confirm modal if active.
-	if m.confirmAction != alertsActionNone {
-		return m.confirmModal.Render(tableView)
-	}
-
-	sb.WriteString(tableView)
-	sb.WriteString("\n")
-	sb.WriteString(theme.Muted.Render("[a] ack  [r] resolve  [/] search  [?] help"))
-
-	return sb.String()
+	return m.top() + m.table.View() + "\n" + m.bottom()
 }
 
 // Title returns the screen name.
@@ -375,7 +355,7 @@ func (m AlertsModel) Title() string { return "Alerts" }
 func (m AlertsModel) KeyHelp() []key.Binding {
 	return []key.Binding{
 		key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "acknowledge alert")),
-		key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "resolve alert (deviation: r=resolve, not refresh)")),
+		key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh alerts")),
 		key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "search filter")),
 	}
 }

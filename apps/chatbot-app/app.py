@@ -7,23 +7,32 @@ Demonstrates signal emission at two layers:
 """
 
 import asyncio
+import os
 import sys
 import time
+from pathlib import Path
 from typing import List, Dict, Any
 from fastapi import FastAPI, HTTPException, WebSocket
 from pydantic import BaseModel
 import uvicorn
 
 # Add parent directory to path for SDK import
-sys.path.insert(0, '/c/Users/Drupad/ArgusXDR')
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from sdk import ArgusClient, Layer, Severity, observe
 
 # Initialize FastAPI app
 app = FastAPI(title="Chatbot App", version="1.0.0")
 
-# Initialize Argus client
-argus_client = None
+# Here and not at startup: @observe takes the client when a function is defined
+ARGUS_URL = os.environ.get("ARGUS_URL", "http://localhost:8080")
+argus_client = ArgusClient(
+    base_url=ARGUS_URL,
+    api_key=os.environ.get("ARGUS_API_KEY"),  # of the app chatbot-app
+    app_id="chatbot-app",
+    app_version="1.0.0",
+    environment="dev",
+)
 
 class ChatMessage(BaseModel):
     role: str  # "user" or "assistant"
@@ -117,20 +126,11 @@ chatbot = Chatbot()
 
 @app.on_event("startup")
 async def startup_event():
-    global argus_client
-    argus_client = ArgusClient(
-        base_url="http://localhost:8080",
-        app_id="chatbot-app",
-        app_version="1.0.0",
-        sdk_version="0.1.0",
-        environment="dev",
-    )
-    await argus_client.__aenter__()
+    argus_client.open()
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    if argus_client:
-        await argus_client.__aexit__(None, None, None)
+    await argus_client.close()
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
@@ -180,7 +180,7 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
 
 if __name__ == "__main__":
     print("Starting Chatbot App...")
-    print("Argus endpoint: http://localhost:8080")
+    print(f"Argus endpoint: {ARGUS_URL}")
     print("Chatbot endpoint: http://localhost:8002")
     print("WebSocket: ws://localhost:8002/ws/chat/default")
     uvicorn.run(app, host="0.0.0.0", port=8002)

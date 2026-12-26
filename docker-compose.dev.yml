@@ -1,0 +1,11 @@
+# For running the server outside of Docker, or the integration tests: opens ClickHouse
+# to programs on this computer. It also ends the isolation of ClickHouse from the
+# network, so use this for development only.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --wait clickhouse postgres redis
+services:
+  clickhouse:
+    networks: [default]
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_PORT:-9000}:9000"
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"

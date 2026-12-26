@@ -92,7 +92,7 @@ func TestHeaders(t *testing.T) {
 			assert.Equal(t, status, w.Code, path)
 			assert.Equal(t, "no-store", w.Header().Get("Cache-Control"), path)
 			assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"), path)
-			assert.Equal(t, "frame-ancestors 'none'", w.Header().Get("Content-Security-Policy"), path)
+			assert.Contains(t, w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'", path)
 			assert.Equal(t, hsts, w.Header().Get("Strict-Transport-Security"), path)
 		}
 	}

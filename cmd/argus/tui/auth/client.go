@@ -3,262 +3,289 @@ package auth
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"strings"
 	"time"
+
+	"github.com/argusxdr/argus/cmd/argus/tui/safetext"
+	"github.com/argusxdr/argus/cmd/argus/tui/transport"
 )
 
-// Client handles authentication requests against the Argus backend.
-// It operates against:
-//   - POST /api/v1/auth/login
-//   - POST /api/v1/auth/mfa/verify
-//   - POST /api/v1/auth/refresh
-//   - POST /api/v1/auth/logout
+// ErrSessionEnded means that the server no longer accepts the session, so the user
+// has to sign in again. Any other error of a refresh is one that can pass.
+var ErrSessionEnded = errors.New("your session has ended, sign in again")
+
+// Client signs in and out, and renews access tokens. It holds the refresh token, as
+// a cookie in memory. It is safe for concurrent use.
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+	// turn is held while the session changes. The server ends a session whose refresh
+	// token is used twice, and a refresh must not undo a logout
+	turn chan struct{}
+	// open is whether the server may have a session of this client, and closed whether
+	// it must start no other. Both are for whoever holds turn
+	open, closed bool
 }
 
-// NewClient creates an auth client targeting the given base URL.
-// A cookie jar is required so the csrf_token cookie set by GET /api/v1/auth/csrf-token
-// is automatically carried on subsequent POST requests (double-submit CSRF pattern).
+var errClosed = errors.New("the program is ending")
+
+// NewClient creates an auth client for the server at baseURL.
 func NewClient(baseURL string) *Client {
-	jar, _ := cookiejar.New(nil) // error only on nil Options — always nil here
-	return &Client{
-		baseURL: baseURL,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-			Jar:     jar,
-		},
+	jar, _ := cookiejar.New(nil) // never fails without options
+	return &Client{baseURL: baseURL, httpClient: transport.NewHTTPClient(jar), turn: make(chan struct{}, 1)}
+}
+
+// Unencrypted returns the host of the server if passwords would travel to it over
+// the network unencrypted, or else "".
+func (c *Client) Unencrypted() string {
+	if !transport.Unencrypted(c.baseURL) {
+		return ""
+	}
+	return transport.Host(c.baseURL)
+}
+
+func (c *Client) lock(ctx context.Context) error {
+	select {
+	case c.turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-// loginRequest is the JSON body sent to POST /api/v1/auth/login.
-type loginRequest struct {
-	Email    string `json:"email"`
-	Password string `json:"password"` // #nosec G101 — this is the field name, not a credential
+func (c *Client) unlock() { <-c.turn }
+
+// tokenResponse is the answer to login, MFA challenge and refresh. The refresh token
+// is not in it but in a cookie.
+type tokenResponse struct {
+	AccessToken string `json:"access_token"`
+	ExpiresIn   int    `json:"expires_in"` // seconds
+	MFARequired bool   `json:"mfa_required"`
+	MFAToken    string `json:"mfa_token"`
 }
 
-// loginResponse is the JSON body returned by POST /api/v1/auth/login.
-type loginResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	MFARequired  bool   `json:"mfa_required"`
-	MFAToken     string `json:"mfa_token"`
-	User         struct {
+// claims returns who the access token is for. That is for display only: it is the
+// server that checks the token.
+func (r *tokenResponse) claims() (email, role string) {
+	var claims struct {
 		Email string `json:"email"`
 		Role  string `json:"role"`
-	} `json:"user"`
+	}
+	if parts := strings.Split(r.AccessToken, "."); len(parts) == 3 {
+		if data, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+			_ = json.Unmarshal(data, &claims)
+		}
+	}
+	return safetext.Line(claims.Email), safetext.Line(claims.Role)
 }
 
-// mfaVerifyRequest is the JSON body sent to POST /api/v1/auth/mfa/verify.
-type mfaVerifyRequest struct {
-	MFAToken string `json:"mfa_token"`
-	Code     string `json:"code"`
+func (r *tokenResponse) expiresAt() time.Time {
+	return time.Now().Add(time.Duration(r.ExpiresIn) * time.Second)
 }
 
-// refreshRequest is the JSON body sent to POST /api/v1/auth/refresh.
-type refreshRequest struct {
-	RefreshToken string `json:"refresh_token"`
+func (r *tokenResponse) state() (*AuthState, error) {
+	if r.AccessToken == "" {
+		return nil, errors.New("the server gave no access token")
+	}
+	email, role := r.claims()
+	state := NewAuthState()
+	state.Set(r.AccessToken, r.expiresAt(), email, role)
+	return state, nil
 }
 
-// fetchCSRF performs GET /api/v1/auth/csrf-token to prime the CSRF cookie and returns
-// the token value from the X-CSRF-Token response header.
-// The server sets the csrf_token cookie (captured by the jar) and echoes the value in
-// the header. Both must be sent on subsequent mutating requests.
+func (c *Client) post(ctx context.Context, path, bearer, csrf string, in, out any) error {
+	body := []byte{}
+	if in != nil {
+		var err error
+		if body, err = json.Marshal(in); err != nil {
+			return errors.New("cannot write the request") // the reason could quote it
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if csrf != "" {
+		req.Header.Set("X-CSRF-Token", csrf)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	return transport.Do(c.httpClient, req, out)
+}
+
+// fetchCSRF returns the token that every changing request under /api/v1/auth but
+// refresh must have in a header. The same token comes in a cookie, which the jar
+// sends back.
 func (c *Client) fetchCSRF(ctx context.Context) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/auth/csrf-token", nil)
 	if err != nil {
-		return "", fmt.Errorf("auth: build csrf-token request: %w", err)
+		return "", err
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("auth: csrf-token request: %w", err)
+		return "", safetext.Error(fmt.Errorf("cannot reach the server: %w", errors.Unwrap(err)))
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", transport.NewStatusError(resp)
+	}
+	for _, cookie := range resp.Cookies() {
+		if cookie.Secure && !strings.HasPrefix(c.baseURL, "https://") {
+			// They never come back over http, so all that follows would fail
+			return "", errors.New("this server accepts logins over https only. Set api.url (ARGUS_API_URL) " +
+				"to the address that users open, its server.public_url")
+		}
+	}
 	token := resp.Header.Get("X-CSRF-Token")
 	if token == "" {
-		return "", fmt.Errorf("auth: csrf-token response missing X-CSRF-Token header")
+		return "", errors.New("the server gave no CSRF token. Is api.url the address of Argus?")
 	}
 	return token, nil
 }
 
-// Login authenticates with email and password.
-// On success: returns a populated *AuthState with mfaRequired=false.
-// On MFA requirement: returns a partial *AuthState (RefreshToken holds the mfa_token
-// scratch value), mfaRequired=true, and no access token.
+// postWithCSRF fetches a CSRF token and then sends the request.
+func (c *Client) postWithCSRF(ctx context.Context, path, bearer string, in, out any) error {
+	csrf, err := c.fetchCSRF(ctx)
+	if err != nil {
+		return err
+	}
+	return c.post(ctx, path, bearer, csrf, in, out)
+}
+
+// Login signs in with email and password. If it reports true, the user also needs a
+// code: the state holds only the token for VerifyMFA.
 func (c *Client) Login(ctx context.Context, email, password string) (*AuthState, bool, error) {
-	// Step 1: fetch CSRF token (also sets csrf_token cookie in the jar).
-	csrfToken, err := c.fetchCSRF(ctx)
-	if err != nil {
-		return nil, false, fmt.Errorf("auth: prefetch csrf token: %w", err)
+	if err := c.lock(ctx); err != nil {
+		return nil, false, err
 	}
-
-	body, err := json.Marshal(loginRequest{Email: email, Password: password})
-	if err != nil {
-		return nil, false, fmt.Errorf("auth: marshal login request: %w", err)
+	defer c.unlock()
+	if c.closed {
+		return nil, false, errClosed
 	}
-
-	// Step 2: POST with X-CSRF-Token header; cookie jar carries the csrf_token cookie.
-	resp, err := c.postWithCSRF(ctx, "/api/v1/auth/login", bytes.NewReader(body), csrfToken)
-	if err != nil {
-		return nil, false, fmt.Errorf("auth: login request: %w", err)
+	var out tokenResponse
+	in := map[string]string{"email": email, "password": password}
+	if err := c.postWithCSRF(ctx, "/api/v1/auth/login", "", in, &out); err != nil {
+		return nil, false, err
 	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, false, fmt.Errorf("auth: read login response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("auth: login failed (status %d): %s", resp.StatusCode, data)
-	}
-
-	var loginResp loginResponse
-	if err := json.Unmarshal(data, &loginResp); err != nil {
-		return nil, false, fmt.Errorf("auth: decode login response: %w", err)
-	}
-
-	state := NewAuthState()
-
-	if loginResp.MFARequired {
-		// Store the mfa_token in RefreshToken field as scratch space.
-		// It will be replaced with the real refresh token after VerifyMFA.
-		state.Set("", loginResp.MFAToken, time.Time{}, "", "")
+	if out.MFARequired {
+		state := NewAuthState()
+		state.setMFAToken(out.MFAToken)
 		return state, true, nil
 	}
-
-	state.Set(
-		loginResp.AccessToken,
-		loginResp.RefreshToken,
-		time.Now().Add(15*time.Minute), // default expiry; real expiry would come from JWT claims
-		loginResp.User.Email,
-		loginResp.User.Role,
-	)
-	return state, false, nil
+	c.open = true
+	state, err := out.state()
+	return state, false, err
 }
 
-// VerifyMFA completes MFA verification.
-// mfaToken is the scratch value stored in state.RefreshToken() after a Login
-// that returned mfaRequired=true.
+// VerifyMFA completes a login with a code from the authenticator app, which has six
+// digits, or a backup code.
 func (c *Client) VerifyMFA(ctx context.Context, mfaToken, code string) (*AuthState, error) {
-	body, err := json.Marshal(mfaVerifyRequest{MFAToken: mfaToken, Code: code})
-	if err != nil {
-		return nil, fmt.Errorf("auth: marshal mfa verify: %w", err)
+	if err := c.lock(ctx); err != nil {
+		return nil, err
 	}
-
-	resp, err := c.post(ctx, "/api/v1/auth/mfa/verify", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("auth: mfa verify request: %w", err)
+	defer c.unlock()
+	if c.closed {
+		return nil, errClosed
 	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("auth: read mfa verify response: %w", err)
+	code = strings.Join(strings.Fields(code), "")
+	in := map[string]string{"mfa_token": mfaToken}
+	if len(code) == 6 && strings.Trim(code, "0123456789") == "" {
+		in["code"] = code
+	} else {
+		in["backup_code"] = code
 	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("auth: mfa verify failed (status %d): %s", resp.StatusCode, data)
+	var out tokenResponse
+	if err := c.postWithCSRF(ctx, "/api/v1/auth/mfa/challenge", "", in, &out); err != nil {
+		return nil, err
 	}
-
-	var loginResp loginResponse
-	if err := json.Unmarshal(data, &loginResp); err != nil {
-		return nil, fmt.Errorf("auth: decode mfa verify response: %w", err)
-	}
-
-	state := NewAuthState()
-	state.Set(
-		loginResp.AccessToken,
-		loginResp.RefreshToken,
-		time.Now().Add(15*time.Minute),
-		loginResp.User.Email,
-		loginResp.User.Role,
-	)
-	return state, nil
+	c.open = true
+	return out.state()
 }
 
-// RefreshTokens posts the current refresh token and mutates state in place.
-// If the refresh fails, state is NOT cleared here — the caller (APIClient) is
-// responsible for calling state.ClearOnLogout() when a refresh failure means
-// the session is definitively over.
+// RefreshTokens replaces the access token in state. If the error is ErrSessionEnded,
+// state is cleared. After any other the session goes on.
 func (c *Client) RefreshTokens(ctx context.Context, state *AuthState) error {
-	body, err := json.Marshal(refreshRequest{RefreshToken: state.RefreshToken()})
+	return c.Renew(ctx, state, state.Bearer())
+}
+
+// Renew is RefreshTokens after the server has refused the access token refused. It
+// does nothing if state has another by now, as when several requests fail together.
+func (c *Client) Renew(ctx context.Context, state *AuthState, refused string) error {
+	if err := c.lock(ctx); err != nil {
+		return err
+	}
+	defer c.unlock()
+	switch state.Bearer() {
+	case "": // signed out meanwhile
+		return ErrSessionEnded
+	case refused:
+	default:
+		return nil
+	}
+
+	var out tokenResponse
+	err := c.post(ctx, "/api/v1/auth/refresh", "", "", nil, &out)
+	var status *transport.StatusError
+	if errors.As(err, &status) && (status.Status == http.StatusUnauthorized || status.Status == http.StatusForbidden) {
+		c.open = false
+		state.ClearOnLogout()
+		return ErrSessionEnded
+	}
+	if err == nil && out.AccessToken == "" {
+		err = errors.New("the server gave no access token")
+	}
 	if err != nil {
-		return fmt.Errorf("auth: marshal refresh: %w", err)
+		return fmt.Errorf("cannot renew the session: %w", err)
 	}
-
-	resp, err := c.post(ctx, "/api/v1/auth/refresh", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("auth: refresh request: %w", err)
+	email, role := out.claims()
+	if !state.replace(refused, out.AccessToken, out.expiresAt(), email, role) {
+		return ErrSessionEnded
 	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("auth: read refresh response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth: refresh failed (status %d)", resp.StatusCode)
-	}
-
-	var loginResp loginResponse
-	if err := json.Unmarshal(data, &loginResp); err != nil {
-		return fmt.Errorf("auth: decode refresh response: %w", err)
-	}
-
-	state.Set(
-		loginResp.AccessToken,
-		loginResp.RefreshToken,
-		time.Now().Add(15*time.Minute),
-		loginResp.User.Email,
-		loginResp.User.Role,
-	)
 	return nil
 }
 
-// Logout posts to /api/v1/auth/logout and calls state.ClearOnLogout() regardless
-// of the HTTP outcome. This ensures tokens are always cleared on logout attempts.
+// Logout ends the session on the server and clears state, whatever the server says.
+// After an error the session may go on. Calling Logout again then tries again, for
+// which the refresh cookie is enough.
 func (c *Client) Logout(ctx context.Context, state *AuthState) error {
-	// Always clear state, even if the HTTP call fails.
+	if err := c.lock(ctx); err != nil {
+		state.ClearOnLogout()
+		return err
+	}
+	defer c.unlock()
+	return c.logout(ctx, state)
+}
+
+// logout is Logout for whoever holds turn. The state is cleared before the next one
+// has its turn, which could renew the session otherwise.
+func (c *Client) logout(ctx context.Context, state *AuthState) error {
 	defer state.ClearOnLogout()
-
-	resp, err := c.post(ctx, "/api/v1/auth/logout", http.NoBody)
-	if err != nil {
-		return fmt.Errorf("auth: logout request: %w", err)
+	err := c.postWithCSRF(ctx, "/api/v1/auth/logout", state.Bearer(), nil, nil)
+	if err == nil {
+		c.open = false
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("auth: logout failed (status %d)", resp.StatusCode)
-	}
-	return nil
+	return err
 }
 
-// post sends a POST request to path with the given body.
-func (c *Client) post(ctx context.Context, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, body)
-	if err != nil {
-		return nil, err
+// Close ends the session, if there is one, for good. It waits for a login that is
+// under way, whose session nobody would end otherwise.
+func (c *Client) Close(ctx context.Context, state *AuthState) error {
+	if err := c.lock(ctx); err != nil {
+		state.ClearOnLogout()
+		return errors.New("the server did not answer in time")
 	}
-	req.Header.Set("Content-Type", "application/json")
-	return c.httpClient.Do(req)
-}
-
-// postWithCSRF sends a POST request with the X-CSRF-Token header set.
-// Use for any mutating auth endpoint that requires the double-submit CSRF pattern.
-// The csrf_token cookie is carried automatically by the client's cookie jar.
-func (c *Client) postWithCSRF(ctx context.Context, path string, body io.Reader, csrfToken string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, body)
-	if err != nil {
-		return nil, err
+	defer c.unlock()
+	c.closed = true
+	if !c.open {
+		return nil
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-CSRF-Token", csrfToken)
-	return c.httpClient.Do(req)
+	return c.logout(ctx, state)
 }

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"testing/synctest"
 	"time"
 
@@ -69,11 +70,23 @@ func routes(t *testing.T, scope string) (*httpserver.Router, *auth.TokenManager)
 	return newRouter(httpserver.Config{Tokens: tokens, Sessions: anySession{}, APIKeys: oneKey{scope: scope}},
 		ingest.NewQueryHandler(nil, nil, nil), newStream(ingest.NewSignalBroadcaster(), tokens),
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusCreated) },
-		httpserver.NewHealth(nil, zap.NewNop())), tokens
+		httpserver.NewHealth(nil, zap.NewNop()), dashboard(t)), tokens
+}
+
+const page = "<!doctype html><title>Argus</title>"
+
+// dashboard stands in for the built one, which a fresh clone does not have.
+func dashboard(t *testing.T) *httpserver.Dashboard {
+	t.Helper()
+	d, err := httpserver.NewDashboard(fstest.MapFS{"index.html": {Data: []byte(page)}})
+	require.NoError(t, err)
+	return d
 }
 
 // publicRoutes is the list in the specification, section 1.
 var publicRoutes = []string{
+	"GET /*", // the dashboard, see TestRoutes_WhatIsNotThere
+	"HEAD /*",
 	"GET /health",
 	"GET /api/v1/setup/status",
 	"POST /api/v1/auth/setup",
@@ -222,11 +235,13 @@ func TestRoutes_WhatIsNotThere(t *testing.T) {
 	require.NoError(t, err)
 	for request, want := range map[string]int{
 		"GET /api": 404, "GET /api/": 404, "GET /api/v1/unknown": 404, "GET /v1/unknown": 404, "GET /v1": 404,
-		"POST /api/v1/setup": 404, "GET /metrics": 404, "GET /metrics/ingest": 404, "GET /debug/pprof/": 404, "GET /": 404,
+		"POST /api/v1/setup": 404, "GET /metrics": 404, "GET /metrics/ingest": 404, "GET /debug/pprof/": 404, "POST /": 404,
 		// Only as they are written
 		"GET /api/v1/rules/": 404, "GET /API/v1/rules": 404, "GET //api/v1/rules": 404, "GET /api/v1/auth/login/../sessions": 404,
 		"GET /api/v1/auth/refresh/../sessions": 404, "GET /api/v1/invite/../rules": 404, "GET /api/v1/invite/x/y": 404,
 		"GET /api/v1/invite/..%2frules": 200, // {"valid": false}, as for every token without a database
+		// The dashboard
+		"GET /": 200, "GET /login": 200, "HEAD /": 200, "POST /login": 404,
 		// Another method
 		"HEAD /health": 405, "OPTIONS /health": 405, "OPTIONS /api/v1/rules": 405, "PUT /v1/signals": 405, "GET /api/v1/auth/login": 405,
 		"TRACE /api/v1/rules": 405,
@@ -240,6 +255,7 @@ func TestRoutes_WhatIsNotThere(t *testing.T) {
 		}
 		h.ServeHTTP(w, req)
 		assert.Equal(t, want, w.Code, request)
+		assert.Equal(t, request == "GET /" || request == "GET /login", strings.Contains(w.Body.String(), page), request)
 		switch {
 		case method == "HEAD":
 		case want == http.StatusNotFound:
@@ -285,7 +301,7 @@ func TestRoutes_CSRF(t *testing.T) {
 	for _, r := range router.Routes() {
 		name := r.Method + " " + r.Pattern
 		// Others need a header that another site cannot send
-		if r.Method == "GET" || !strings.HasPrefix(r.Pattern, "/api/v1/auth/") && r.Access != httpserver.Public() {
+		if r.Method == "GET" || r.Method == "HEAD" || !strings.HasPrefix(r.Pattern, "/api/v1/auth/") && r.Access != httpserver.Public() {
 			continue
 		}
 		if i := slices.Index(exceptions, name); i >= 0 {
@@ -347,7 +363,7 @@ func live(t *testing.T) (string, *ingest.SignalBroadcaster, *auth.TokenManager) 
 	tokens := auth.NewTokenManager(auth.TokenConfig{PrivateKey: key, PublicKey: &key.PublicKey})
 	h, err := newRouter(httpserver.Config{Tokens: tokens, Sessions: anySession{}, APIKeys: oneKey{scope: "signals:write"}},
 		ingest.NewQueryHandler(nil, nil, nil), newStream(broadcaster, tokens),
-		receiver.HandlePostSignals, httpserver.NewHealth(nil, zap.NewNop())).Build()
+		receiver.HandlePostSignals, httpserver.NewHealth(nil, zap.NewNop()), dashboard(t)).Build()
 	require.NoError(t, err)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)

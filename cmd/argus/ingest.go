@@ -221,11 +221,18 @@ func runIngest(cmd *cobra.Command, args []string) error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 
-	// Graceful shutdown sequence
-	httpServer.Shutdown(shutdownCtx)
-	metricsServer.Shutdown(shutdownCtx)
+	// Both receivers at once: a slow HTTP request must not keep gRPC accepting signals
 	time.AfterFunc(3*time.Second, grpcServer.Stop) // a stream can stay open for days
-	grpcServer.GracefulStop()
+	grpcStopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(grpcStopped)
+	}()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		log.Error("http server did not stop in time", zap.Error(err))
+	}
+	_ = metricsServer.Shutdown(shutdownCtx)
+	<-grpcStopped
 	closeIngest(queue, batchWriter, log)
 
 	log.Info("ingest subsystem stopped")

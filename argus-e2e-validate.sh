@@ -20,6 +20,8 @@
 #   --llm-url   URL       LLM inference engine URL (default: http://localhost:8081)
 #   --email     EMAIL     Admin email
 #   --password  PASSWORD  Admin password
+#   --setup-code CODE     First run only: the code that the server logs. To see it:
+#                         docker compose logs argus-server | grep setup_code | tail -n 1
 #   --skip-llm            Skip live LLM calls — inject mock signals only
 #   --json-out  FILE      JSON report output file  (default: argus-validate-results.json)
 #   --no-color            Disable ANSI colour output
@@ -36,6 +38,8 @@ ARGUS_URL="http://localhost:8080"
 LLM_URL="http://localhost:8081"
 EMAIL=""
 PASSWORD=""
+SETUP_CODE=""
+APP_ID="argus-e2e-validate"
 SKIP_LLM=false
 JSON_OUT="argus-validate-results.json"
 USE_COLOR=true
@@ -51,6 +55,7 @@ while [[ $# -gt 0 ]]; do
     --llm-url)    LLM_URL="$2";    shift 2 ;;
     --email)      EMAIL="$2";      shift 2 ;;
     --password)   PASSWORD="$2";   shift 2 ;;
+    --setup-code) SETUP_CODE="$2"; shift 2 ;;
     --skip-llm)   SKIP_LLM=true;   shift   ;;
     --json-out)   JSON_OUT="$2";   shift 2 ;;
     --no-color)   USE_COLOR=false; shift   ;;
@@ -58,7 +63,7 @@ while [[ $# -gt 0 ]]; do
     --retry)      MAX_RETRY="$2";  shift 2 ;;
     --help)
       echo "Usage: bash argus-e2e-validate.sh [--argus-url URL] [--llm-url URL]"
-      echo "       [--email EMAIL] [--password PASS] [--skip-llm] [--verbose]"
+      echo "       [--email EMAIL] [--password PASS] [--setup-code CODE] [--skip-llm] [--verbose]"
       echo "       [--no-color] [--retry N] [--json-out FILE]"
       exit 0
       ;;
@@ -264,6 +269,7 @@ if [[ "$NEEDS_SETUP" == "true" ]]; then
   if [[ -z "$PASSWORD" ]]; then
     _id=$(gen_id); PASSWORD="ArgusE2E-${_id:0:12}!"
   fi
+  if [[ -z "$SETUP_CODE" ]]; then read -rp "Setup code (field setup_code in the server log): " SETUP_CODE; fi
   _stamp=$(portable_stamp)
   INSTANCE_NAME="argus-e2e-${_stamp:0:8}"
 
@@ -278,10 +284,11 @@ if [[ "$NEEDS_SETUP" == "true" ]]; then
 
   BOOTSTRAP_BODY=$(jq -cn \
     --arg e "$EMAIL" --arg p "$PASSWORD" \
-    --arg n "Argus E2E Admin" --arg i "$INSTANCE_NAME" --arg a "e2e-test-app" \
-    '{email:$e,password:$p,display_name:$n,instance_name:$i,app_name:$a}')
+    --arg n "Argus E2E Admin" --arg i "$INSTANCE_NAME" --arg a "E2E validation" \
+    --arg id "$APP_ID" --arg c "$SETUP_CODE" \
+    '{setup_code:$c,app_id:$id,email:$e,password:$p,display_name:$n,instance_name:$i,app_name:$a}')
   BOOTSTRAP_RESP=$(http_post "$ARGUS_URL/api/v1/auth/setup" "$BOOTSTRAP_BODY") || {
-    err "Bootstrap failed — check backend logs"; exit 2
+    err "Bootstrap failed — is the setup code the latest one in the server log?"; exit 2
   }
   verbose "bootstrap resp: $BOOTSTRAP_RESP"
   JWT=$(echo "$BOOTSTRAP_RESP" | jq -r '.access_token // empty')
@@ -308,8 +315,12 @@ else
 
   info "Creating test API key…"
   _stamp=$(portable_stamp)
-  APIKEY_BODY=$(jq -cn --arg n "e2e-validate-${_stamp}" \
-    '{name:$n,scopes:["signals:write","signals:read"]}')
+  # An app that is there already gives an error, which is fine
+  curl -s -o /dev/null -X POST "$ARGUS_URL/api/v1/apps" -c "$COOKIE_JAR" -b "$COOKIE_JAR" \
+    -H "Content-Type: application/json" -H "Authorization: Bearer $JWT" -H "X-CSRF-Token: $CSRF_TOKEN" \
+    -d "$(jq -cn --arg id "$APP_ID" '{app_id:$id,name:"E2E validation"}')" --max-time 30 || true
+  APIKEY_BODY=$(jq -cn --arg n "e2e-validate-${_stamp}" --arg id "$APP_ID" \
+    '{name:$n,app_id:$id,scopes:["signals:write","signals:read"]}')
   APIKEY_RESP=$(http_post "$ARGUS_URL/api/v1/api-keys" "$APIKEY_BODY" "$JWT") || {
     err "Failed to create API key"; exit 2
   }
@@ -319,8 +330,6 @@ else
   check_pass "API key created for test run"
 fi
 
-info "JWT:     ${JWT:0:40}…"
-info "API Key: ${API_KEY:0:20}…"
 
 # ─────────────────────────────────────────────
 #  Step 4: Detect LLM
@@ -466,6 +475,7 @@ build_signal() {
     --arg layer     "$layer" \
     --arg category  "$category" \
     --arg severity  "$severity" \
+    --arg app       "$APP_ID" \
     --arg ctx_key   "$ctx_key" \
     --argjson ctx   "$ctx_val" \
     '{
@@ -475,7 +485,7 @@ build_signal() {
       layer:      $layer,
       category:   $category,
       severity:   $severity,
-      source:     {app_id: "argus-e2e-validate", environment: "e2e"},
+      source:     {app_id: $app, environment: "e2e"},
       ($ctx_key): $ctx
     }'
 }
@@ -498,21 +508,6 @@ inject_signal() {
       return 0
     fi
     verbose "inject /v1/signals failed HTTP $http_code: $resp"
-
-    # Fallback path
-    resp=$(curl -s -X POST "$ARGUS_URL/api/v1/ingest/signals" \
-      -H "Content-Type: application/json" -H "X-Argus-API-Key: $API_KEY" \
-      -H "Accept: application/json" -d "$sig" \
-      -w "\n__HTTP_STATUS__%{http_code}" --max-time 30 2>/dev/null)
-    http_code="${resp##*__HTTP_STATUS__}"
-    resp="${resp%__HTTP_STATUS__*}"
-    resp="${resp%$'\n'}"
-    if [[ "$http_code" == "200" || "$http_code" == "201" || "$http_code" == "202" || "$http_code" == "204" ]]; then
-      verbose "inject OK ($http_code): $resp"
-      echo "$resp"
-      return 0
-    fi
-    verbose "inject /api/v1/ingest/signals failed HTTP $http_code: $resp"
 
     attempt=$((attempt+1))
     [[ $attempt -lt $MAX_RETRY ]] && portable_sleep 2

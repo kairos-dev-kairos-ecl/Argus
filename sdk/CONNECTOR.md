@@ -8,14 +8,15 @@ Wraps raw signal emission with lifecycle management, batching, error handling, a
 Instead of directly using the low-level SDK (`emit_signal`), use **Sensors** and **Connectors**:
 
 ```python
+import os
 from sdk.connector import Sensor, ConnectorType, Layer, Severity
 
-# Initialize sensor (one per app)
+# Initialize sensor (one per app). The API key is for that app
 sensor = Sensor(
     connector_type=ConnectorType.BUFFER,  # Use batching
     config={
         "base_url": "http://localhost:8080",
-        "app_id": "my-app",
+        "api_key": os.environ["ARGUS_API_KEY"],
         "max_batch_size": 100,
         "flush_interval_seconds": 5.0,
     }
@@ -26,7 +27,7 @@ await sensor.emit(
     layer=Layer.L5_OUTPUT_DECODING,
     category="inference.completion",
     severity=Severity.INFO,
-    context={"tokens": 150, "latency_ms": 250},
+    context={"output_tokens": 150, "ttft_ms": 250},
     duration_ms=125.5
 )
 
@@ -37,17 +38,16 @@ await sensor.close()
 ## Connector Types
 
 ### 1. **DirectConnector** (Default)
-Direct HTTP calls to Argus for each signal.
+Sends each signal as soon as possible, in the background.
 
 **Use when:**
 - Low latency required
 - Signals are infrequent
-- Guaranteed delivery important
 
 ```python
 sensor = Sensor(connector_type=ConnectorType.DIRECT, config={
     "base_url": "http://localhost:8080",
-    "app_id": "my-app",
+    "api_key": os.environ["ARGUS_API_KEY"],
 })
 ```
 
@@ -62,7 +62,7 @@ Batches signals and flushes periodically.
 ```python
 sensor = Sensor(connector_type=ConnectorType.BUFFER, config={
     "base_url": "http://localhost:8080",
-    "app_id": "my-app",
+    "api_key": os.environ["ARGUS_API_KEY"],
     "max_batch_size": 100,           # Flush when 100 signals queued
     "flush_interval_seconds": 5.0,   # Or every 5 seconds
 })
@@ -90,7 +90,7 @@ sensor = Sensor(connector_type=ConnectorType.OTLP, config={
 ### Pattern 1: Context Manager (Recommended)
 
 ```python
-async with Sensor(config={"app_id": "my-app"}) as sensor:
+async with Sensor(config={"api_key": API_KEY}) as sensor:
     # Emit signals
     await sensor.emit(
         layer=Layer.L5_OUTPUT_DECODING,
@@ -102,7 +102,7 @@ async with Sensor(config={"app_id": "my-app"}) as sensor:
 ### Pattern 2: Manual Lifecycle
 
 ```python
-sensor = Sensor(config={"app_id": "my-app"})
+sensor = Sensor(config={"api_key": API_KEY})
 
 try:
     await sensor.emit(
@@ -116,7 +116,7 @@ finally:
 ### Pattern 3: Decorator
 
 ```python
-sensor = Sensor(config={"app_id": "my-app"})
+sensor = Sensor(config={"api_key": API_KEY})
 
 @observe(sensor, Layer.L5_OUTPUT_DECODING, "inference.ollama")
 async def call_ollama(prompt: str) -> str:
@@ -200,16 +200,21 @@ async def my_function():
 config = {
     # Backend connection
     "base_url": "http://localhost:8080",
-    "app_id": "my-app",
+    "api_key": os.environ["ARGUS_API_KEY"],
+    "app_id": "my-app",        # The app of the key. Leave it out and Argus fills it in
     "app_version": "1.0.0",
     "environment": "production",
     "timeout": 30.0,
+    "buffer_size": 1000,       # Signals that can wait. More are dropped
+    "close_timeout": 5.0,      # Seconds that close() may take to send the rest
 
     # Buffering (BufferedConnector only)
     "max_batch_size": 100,
     "flush_interval_seconds": 5.0,
 }
 ```
+
+No connector waits for Argus. `emit` returns `False` only if the signal is dropped. What happens if Argus cannot be reached or refuses signals is in [python/README.md](python/README.md#fail-open-behavior). `sensor.emit_nowait(...)` is for code that is not async.
 
 ## Examples
 
@@ -218,6 +223,7 @@ config = {
 ```python
 from sdk.connector import Sensor, ConnectorType, Layer, Severity
 import aiohttp
+import os
 import time
 
 class InstrumentedOllama:
@@ -227,7 +233,7 @@ class InstrumentedOllama:
             connector_type=ConnectorType.BUFFER,
             config={
                 "base_url": "http://localhost:8080",
-                "app_id": "ollama-instrumented",
+                "api_key": os.environ["ARGUS_API_KEY"],
             }
         )
 
@@ -248,9 +254,7 @@ class InstrumentedOllama:
                 category="inference.ollama",
                 severity=Severity.INFO,
                 context={
-                    "model": model,
-                    "prompt_length": len(prompt),
-                    "response_length": len(result),
+                    "finish_reason": "stop",
                 },
                 duration_ms=duration_ms,
             )
@@ -279,7 +283,7 @@ import time
 import uuid
 
 app = FastAPI()
-sensor = Sensor(config={"app_id": "fastapi-app"})
+sensor = Sensor(config={"api_key": API_KEY})
 
 @app.middleware("http")
 async def sensor_middleware(request: Request, call_next):
@@ -299,7 +303,7 @@ async def sensor_middleware(request: Request, call_next):
             severity=Severity.INFO if response.status_code < 400 else Severity.HIGH,
             context={
                 "path": request.url.path,
-                "status": response.status_code,
+                "status_code": response.status_code,
                 "method": request.method,
             },
             duration_ms=duration_ms,
@@ -323,7 +327,7 @@ async def sensor_middleware(request: Request, call_next):
 from sdk.connector import Sensor, Layer
 
 async def rag_pipeline(query: str, trace_id: str):
-    sensor = Sensor(config={"app_id": "rag-app"})
+    sensor = Sensor(config={"api_key": API_KEY})
     sensor.set_trace_id(trace_id)
 
     try:
@@ -331,7 +335,7 @@ async def rag_pipeline(query: str, trace_id: str):
         await sensor.emit(
             layer=Layer.L7_RAG_RETRIEVAL,
             category="retrieval.search",
-            context={"query": query},
+            context={"query_text": query},
         )
         documents = await retrieve_documents(query)
 
@@ -339,7 +343,7 @@ async def rag_pipeline(query: str, trace_id: str):
         await sensor.emit(
             layer=Layer.L7_RAG_RETRIEVAL,
             category="retrieval.rerank",
-            context={"documents_count": len(documents)},
+            context={"results_count": len(documents)},
         )
         top_docs = await rerank_documents(documents)
 
@@ -347,7 +351,6 @@ async def rag_pipeline(query: str, trace_id: str):
         await sensor.emit(
             layer=Layer.L5_OUTPUT_DECODING,
             category="inference.generation",
-            context={"context_length": sum(len(d) for d in top_docs)},
         )
         answer = await generate_answer(top_docs, query)
 
@@ -364,11 +367,11 @@ async def rag_pipeline(query: str, trace_id: str):
 ```python
 from sdk.client import ArgusClient, Layer
 
-client = ArgusClient(base_url="http://localhost:8080")
-success = await client.emit_signal(
-    layer=Layer.L5_OUTPUT_DECODING,
-    category="test",
-)
+async with ArgusClient(base_url="http://localhost:8080", api_key=API_KEY) as client:
+    success = await client.emit_signal(
+        layer=Layer.L5_OUTPUT_DECODING,
+        category="test",
+    )
 ```
 
 ### After (Connector)
@@ -378,7 +381,7 @@ from sdk.connector import Sensor, ConnectorType, Layer
 
 sensor = Sensor(
     connector_type=ConnectorType.DIRECT,
-    config={"base_url": "http://localhost:8080"}
+    config={"base_url": "http://localhost:8080", "api_key": API_KEY}
 )
 success = await sensor.emit(
     layer=Layer.L5_OUTPUT_DECODING,
@@ -393,7 +396,7 @@ await sensor.close()
 2. **Set appropriate batch size** based on your signal volume
 3. **Use async patterns** - never block on signal emission
 4. **Fail-open** - signals are non-critical, app should continue if Argus down
-5. **Monitor** - check drop counters via metrics endpoint
+5. **Monitor** - `sensor.connector.client.get_stats()` counts dropped signals
 
 ## Testing
 
@@ -418,7 +421,7 @@ Application Code
    Sensor (high-level API)
       ↓
    Connector (pluggable backend)
-      ├─ DirectConnector (HTTP per signal)
+      ├─ DirectConnector (HTTP, as soon as possible)
       ├─ BufferedConnector (batched HTTP)
       ├─ OTLPConnector (OTLP protocol)
       └─ NoOpConnector (testing)

@@ -11,7 +11,8 @@ export function SpanHud({ span, visible, x, y }: SpanHudProps) {
   if (!visible) return null
 
   const rows: Array<{ label: string; value: string }> = [
-    { label: 'LAYER', value: `L${span.layer}` },
+    { label: 'NAME', value: span.name },
+    { label: 'LAYER', value: span.layer_name },
     { label: 'DURATION', value: `${span.duration_ms}MS` },
     { label: 'TTFT', value: span.ttft_ms != null ? `${span.ttft_ms}MS` : '—' },
     { label: 'TOKENS', value: span.tokens != null ? String(span.tokens) : '—' },
@@ -20,6 +21,7 @@ export function SpanHud({ span, visible, x, y }: SpanHudProps) {
 
   return (
     <div
+      role="tooltip"
       style={{
         position: 'fixed',
         top: y,
@@ -47,7 +49,7 @@ export function SpanHud({ span, visible, x, y }: SpanHudProps) {
             style={{
               width: '80px',
               textTransform: 'uppercase',
-              color: 'var(--color-muted)',
+              color: '#A0A0A0',
               flexShrink: 0,
               letterSpacing: '0.06em',
             }}

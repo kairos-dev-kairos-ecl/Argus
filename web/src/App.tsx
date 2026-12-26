@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MainLayout } from './layouts/MainLayout'
@@ -23,6 +23,9 @@ import { ProfilePage } from './pages/ProfilePage'
 import { ConfigPage } from './pages/ConfigPage'
 import { useLayerStore } from './stores/layer'
 import { useAuthStore } from './stores/auth'
+import { ApiError } from './services/types'
+import { isSessionOver } from './services/http'
+import { Button, ErrorMessage, LoadingRows } from './components/form'
 import './styles/globals.css'
 
 /**
@@ -38,10 +41,10 @@ import './styles/globals.css'
  *     /           → DashboardPage
  *     /dashboard  → DashboardPage
  *     /trace/:id  → TracePage
- *     /query      → QueryPage
+ *     /query      → QueryPage (needs query:execute)
  *     /incidents  → IncidentsPage
  *     /alerts     → AlertsPage
- *     /apps       → AppsPage
+ *     /apps       → AppsPage (needs apps:manage)
  *     /connectors → ConnectorConfigPage
  *     /rules      → RulesPage
  *     /settings   → SettingsPage
@@ -53,37 +56,42 @@ import './styles/globals.css'
  */
 function App() {
   const { initializeStatuses } = useLayerStore()
-  const { refreshToken } = useAuthStore()
-  const queryClient = useMemo(() => new QueryClient(), [])
-  const [isInitialized, setIsInitialized] = useState(false)
+  const { refreshToken, user } = useAuthStore()
+  const queryClient = useMemo(() => new QueryClient({ defaultOptions: { queries: {
+    // What the server refuses once, it refuses again
+    retry: (failures, error) =>
+      failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
+  } } }), [])
+  const [start, setStart] = useState<'waiting' | 'done' | { error: string }>('waiting')
+
+  // The refresh cookie signs the user in, if there is one
+  const restoreSession = useCallback(async () => {
+    try {
+      await refreshToken()
+      setStart('done')
+    } catch (error) {
+      // A login would not help if the server cannot answer, and they may still have a session
+      setStart(isSessionOver(error) ? 'done' : { error: error instanceof Error ? error.message : 'Something went wrong' })
+    }
+  }, [refreshToken])
 
   useEffect(() => {
-    const initialize = async () => {
-      initializeStatuses()
+    initializeStatuses()
+    restoreSession()
+  }, [initializeStatuses, restoreSession])
 
-      // Attempt silent token refresh on app load to restore session from
-      // existing HttpOnly refresh cookie. Failure is expected when not logged in.
-      try {
-        await refreshToken()
-      } catch (error) {
-        // Not authenticated — ProtectedRoute will redirect to /login
-      } finally {
-        // Mark initialization complete - allow routes to render
-        setIsInitialized(true)
-      }
-    }
+  // The next user must not see what this one could
+  const userID = user?.id
+  useEffect(() => () => queryClient.clear(), [queryClient, userID])
 
-    initialize()
-  }, [initializeStatuses, refreshToken])
-
-  // Show loading screen while initializing
-  if (!isInitialized) {
+  if (start === 'waiting') {
+    return <div style={{ padding: 24 }}><LoadingRows /></div>
+  }
+  if (start !== 'done') {
     return (
-      <div className="flex items-center justify-center h-screen bg-background">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-500 mx-auto mb-4" />
-          <p className="text-muted-foreground">Initializing application...</p>
-        </div>
+      <div style={{ maxWidth: 480, margin: '20vh auto', padding: 24 }}>
+        <ErrorMessage>Argus is not available now: {start.error}</ErrorMessage>
+        <Button onClick={() => { setStart('waiting'); restoreSession() }}>Try again</Button>
       </div>
     )
   }
@@ -112,7 +120,14 @@ function App() {
                     {/* Investigation */}
                     <Route path="/trace/:traceId" element={<TracePage />} />
                     <Route path="/trace" element={<TracePage />} />
-                    <Route path="/query" element={<QueryPage />} />
+                    <Route
+                      path="/query"
+                      element={
+                        <ProtectedRoute requiredPermission="query:execute">
+                          <QueryPage />
+                        </ProtectedRoute>
+                      }
+                    />
 
                     {/* Kairos */}
                     <Route path="/kairos" element={<KairosPage />} />
@@ -122,7 +137,14 @@ function App() {
                     <Route path="/alerts" element={<AlertsPage />} />
 
                     {/* Configuration */}
-                    <Route path="/apps" element={<AppsPage />} />
+                    <Route
+                      path="/apps"
+                      element={
+                        <ProtectedRoute requiredPermission="apps:manage">
+                          <AppsPage />
+                        </ProtectedRoute>
+                      }
+                    />
                     <Route path="/connectors" element={<ConnectorConfigPage />} />
                     <Route path="/connectors/:appId" element={<ConnectorConfigPage />} />
                     <Route path="/rules" element={<RulesPage />} />

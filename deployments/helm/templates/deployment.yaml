@@ -1,4 +1,4 @@
-{{- /* Ingest Deployment */ -}}
+{{/* Ingest Deployment */}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,8 +18,9 @@ spec:
         {{- include "argus.selectorLabels" . | nindent 8 }}
         component: ingest
       annotations:
+        checksum/storage: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        prometheus.io/port: "9092"
         prometheus.io/path: "/metrics"
     spec:
       {{- with .Values.nodeSelector }}
@@ -37,8 +38,9 @@ spec:
       serviceAccountName: {{ include "argus.serviceAccountName" . }}
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        runAsUser: 65532 # as in the image
+        runAsGroup: 65532
+        fsGroup: 65532
       containers:
       - name: argus
         image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -48,12 +50,12 @@ spec:
         args:
           - ingest
           - --grpc-addr=0.0.0.0:5001
-          - --http-addr=0.0.0.0:8080
-          - --postgres-dsn=postgres://{{ .Values.storage.postgres.username }}:{{ .Values.storage.postgres.password }}@{{ .Values.storage.postgres.host }}:{{ .Values.storage.postgres.port }}/{{ .Values.storage.postgres.database }}?sslmode={{ .Values.storage.postgres.sslMode }}
-          - --clickhouse-dsn=clickhouse://{{ .Values.storage.clickhouse.addr }}/{{ .Values.storage.clickhouse.database }}
           - --queue-capacity={{ .Values.ingest.queueCapacity }}
           - --batch-size={{ .Values.ingest.batchSize }}
           - --batch-interval={{ .Values.ingest.flushInterval }}
+        envFrom:
+        - secretRef:
+            name: {{ include "argus.storageSecret" . }}
         ports:
         - name: grpc
           containerPort: 5001
@@ -61,11 +63,15 @@ spec:
         - name: http
           containerPort: 8080
           protocol: TCP
+        - name: metrics
+          containerPort: 9092
+          protocol: TCP
         env:
-        - name: ARGUS_LOGGING_LEVEL
-          value: {{ .Values.logging.level | quote }}
-        - name: ARGUS_LOGGING_FORMAT
-          value: {{ .Values.logging.format | quote }}
+        - name: ARGUS_SERVER_HTTP_ADDR
+          value: "0.0.0.0:8080"
+        # Needs no login, so everything that can reach the pod can read the metrics
+        - name: ARGUS_SERVER_METRICS_ADDR
+          value: "0.0.0.0:9092"
         livenessProbe:
           httpGet:
             path: /health
@@ -99,7 +105,7 @@ spec:
 
 ---
 
-{{- /* Query API Deployment */ -}}
+{{/* Query API Deployment */}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -109,6 +115,9 @@ metadata:
     component: api
 spec:
   replicas: {{ .Values.replicaCount.api }}
+  # Two pods on different nodes cannot share the volume
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "argus.selectorLabels" . | nindent 6 }}
@@ -119,8 +128,9 @@ spec:
         {{- include "argus.selectorLabels" . | nindent 8 }}
         component: api
       annotations:
+        checksum/storage: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        prometheus.io/port: "9091"
         prometheus.io/path: "/metrics"
     spec:
       {{- with .Values.nodeSelector }}
@@ -138,8 +148,9 @@ spec:
       serviceAccountName: {{ include "argus.serviceAccountName" . }}
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        runAsUser: 65532 # as in the image
+        runAsGroup: 65532
+        fsGroup: 65532
       containers:
       - name: argus
         image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -148,17 +159,34 @@ spec:
           - /usr/local/bin/argus
         args:
           - api
-          - --http-addr=0.0.0.0:8080
-          - --clickhouse-dsn=clickhouse://{{ .Values.storage.clickhouse.addr }}/{{ .Values.storage.clickhouse.database }}
+        envFrom:
+        - secretRef:
+            name: {{ include "argus.storageSecret" . }}
         ports:
         - name: http
           containerPort: 8080
           protocol: TCP
+        - name: metrics
+          containerPort: 9091
+          protocol: TCP
         env:
-        - name: ARGUS_LOGGING_LEVEL
-          value: {{ .Values.logging.level | quote }}
-        - name: ARGUS_LOGGING_FORMAT
-          value: {{ .Values.logging.format | quote }}
+        - name: ARGUS_SERVER_HTTP_ADDR
+          value: "0.0.0.0:8080"
+        # Needs no login, so everything that can reach the pod can read the metrics
+        - name: ARGUS_SERVER_METRICS_ADDR
+          value: "0.0.0.0:9091"
+        - name: ARGUS_REDIS_ADDR
+          value: {{ .Values.storage.redis.addr | quote }}
+        - name: ARGUS_SERVER_DATA_DIR
+          value: /var/lib/argus
+        {{- with .Values.publicUrl }}
+        - name: ARGUS_SERVER_PUBLIC_URL
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.trustedProxies }}
+        - name: ARGUS_SERVER_TRUSTED_PROXIES
+          value: {{ join "," . | quote }}
+        {{- end }}
         livenessProbe:
           httpGet:
             path: /health
@@ -186,6 +214,11 @@ spec:
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+        - name: data
+          mountPath: /var/lib/argus
       volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: {{ .Values.persistence.existingClaim | default (printf "%s-data" (include "argus.fullname" .)) }}
       - name: tmp
         emptyDir: {}

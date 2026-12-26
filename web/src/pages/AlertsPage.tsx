@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import axios from 'axios'
+import { apiClient } from '../lib/axios-client'
 
 interface Alert {
   id: string
@@ -30,7 +30,7 @@ export const AlertsPage: React.FC = () => {
       if (ruleFilter !== 'all') params.rule_name = ruleFilter
       if (severityFilter !== 'all') params.severity = severityFilter
       if (statusFilter !== 'all') params.status = statusFilter
-      const res = await axios.get('/api/v1/alerts', { params })
+      const res = await apiClient.get('/alerts', { params })
       return res.data.alerts || []
     },
     staleTime: 30000,
@@ -39,7 +39,7 @@ export const AlertsPage: React.FC = () => {
   const { data: rules = [] } = useQuery({
     queryKey: ['rules-list'],
     queryFn: async () => {
-      const res = await axios.get('/api/v1/rules?limit=100')
+      const res = await apiClient.get('/rules?limit=100')
       return res.data.rules || []
     },
     staleTime: 60000,
@@ -199,7 +199,7 @@ const AlertDetailModal: React.FC<{ alert: Alert; onClose: () => void }> = ({
   const handleSuppress = async () => {
     setIsSuppressing(true)
     try {
-      await axios.post(`/api/v1/alerts/${alert.id}/suppress`)
+      await apiClient.post(`/alerts/${alert.id}/suppress`)
       onClose()
     } catch (error) {
       console.error('Failed to suppress alert:', error)

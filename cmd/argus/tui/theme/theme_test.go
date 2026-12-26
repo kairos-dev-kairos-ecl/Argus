@@ -51,8 +51,8 @@ func TestLayerBadge_Colors(t *testing.T) {
 // status colors from the design system.
 func TestSeverityBadge_Colors(t *testing.T) {
 	cases := []struct {
-		sev      string
-		wantFG   string
+		sev    string
+		wantFG string
 	}{
 		{"CRIT", "#EF4444"},
 		{"HI", "#EAB308"},

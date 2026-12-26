@@ -58,3 +58,17 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+A user name or password as part of a URL
+*/}}
+{{- define "argus.userinfo" -}}
+{{- . | toString | urlquery | replace "+" "%20" }}
+{{- end }}
+
+{{/*
+The secret with the addresses and passwords of the databases
+*/}}
+{{- define "argus.storageSecret" -}}
+{{- .Values.storage.existingSecret | default (printf "%s-storage" (include "argus.fullname" .)) }}
+{{- end }}

@@ -1,4 +1,4 @@
-{{- /* Service for gRPC (ingest-only) */ -}}
+{{/* Service for gRPC (ingest-only) */}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -23,13 +23,14 @@ spec:
 
 ---
 
-{{- /* Service for HTTP (both ingest and API) */ -}}
+{{/* Service for signals over HTTP, with OTLP (ingest-only) */}}
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "argus.fullname" . }}-http
   labels:
     {{- include "argus.labels" . | nindent 4 }}
+    component: ingest
   {{- with .Values.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -43,10 +44,11 @@ spec:
     name: http
   selector:
     {{- include "argus.selectorLabels" . | nindent 4 }}
+    component: ingest
 
 ---
 
-{{- /* Service for API only (query endpoint) */ -}}
+{{/* Service for the dashboard and the API */}}
 apiVersion: v1
 kind: Service
 metadata:

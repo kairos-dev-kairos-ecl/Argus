@@ -5,7 +5,7 @@ Production-grade signal emission SDK for TypeScript and Node.js applications.
 ## Features
 
 - **Minimal Overhead**: <5ms p99 overhead per signal
-- **Fail-Open**: Continues if Argus unreachable (drop counter)
+- **Fail-Open**: Never waits for Argus. Signals are kept in a bounded buffer and sent again
 - **Middleware Pattern**: Automatic Express instrumentation
 - **Async-First**: Promise-based, await-compatible
 - **Trace Correlation**: Automatic trace ID propagation
@@ -17,6 +17,10 @@ Production-grade signal emission SDK for TypeScript and Node.js applications.
 npm install @argusxdr/sdk
 ```
 
+## API Key
+
+Argus refuses signals without an API key. The first-run setup shows the first key, and each new app gets one. A key is for one app and needs the scope `signals:write`. Keep it out of the code, for example in an environment variable.
+
 ## Quick Start
 
 ```typescript
@@ -24,11 +28,11 @@ import { ArgusClient, Layer, Severity, argusMiddleware } from '@argusxdr/sdk';
 import express from 'express';
 
 const app = express();
-const client = new ArgusClient(
-  'http://localhost:8080',
-  'my-app',
-  '1.0.0'
-);
+const client = new ArgusClient({
+  baseUrl: 'http://localhost:8080',
+  apiKey: process.env.ARGUS_API_KEY,
+  appVersion: '1.0.0',
+});
 
 await client.initialize();
 
@@ -65,10 +69,10 @@ app.use(argusMiddleware({
   layer: Layer.L9_API_GATEWAY,
   category: 'http.request',
   excludePaths: ['/health', '/metrics'],
-  includeRequestBody: true,
-  includeResponseBody: true,
 }));
 ```
+
+`includeRequestBody` and `includeResponseBody` add the first 1000 characters of the bodies. Only the context of layer `L10_APPLICATION` has room for them.
 
 ### Manual Signal Emission
 
@@ -85,7 +89,7 @@ const success = await client.emitSignal(
   125  // duration_ms
 );
 
-console.log(`Signal emitted: ${success}`);
+console.log(`Signal will be sent: ${success}`);
 ```
 
 ### With Trace Correlation
@@ -101,21 +105,31 @@ await client.emitSignal(Layer.L5_OUTPUT_DECODING, ...);
 ## Configuration
 
 ```typescript
-const client = new ArgusClient(
-  'http://localhost:8080',  // Argus endpoint
-  'my-app',                 // Application ID
-  '1.0.0',                  // Version
-  '0.1.0',                  // SDK version
-  'production',             // Environment
-  30000,                    // Timeout (ms)
-);
+const client = new ArgusClient({
+  baseUrl: 'https://argus.example.com',
+  apiKey: process.env.ARGUS_API_KEY, // X-Argus-API-Key
+  appId: 'my-app',          // The app of the key. Leave it out and Argus fills it in
+  appVersion: '1.0.0',
+  environment: 'production',
+  timeout: 30000,           // Milliseconds to wait for an answer
+  bufferSize: 1000,         // Signals that can wait. More are dropped
+  batchSize: 100,           // Signals in one request, at most
+  flushInterval: 0,         // SECONDS to wait for a batch to fill up, not milliseconds
+  closeTimeout: 5000,       // Milliseconds that close() may take to send the rest
+});
 
 await client.initialize();
+// ...
+await client.close(); // sends what still waits
 ```
+
+If `appId` is not the app of the key, Argus refuses the signals with 403. Over plain `http` to another machine the key can be read on the way: the SDK warns about that. Use `https`.
+
+Context fields that the layer does not have are left out, and logged once. For `L10_APPLICATION` they go into the custom attributes.
 
 ## Buffering
 
-For high-volume applications, use buffering:
+The client has a buffer of its own. `await client.flush()` waits until Argus has answered for all signals so far, and `client.getStats()` counts what was taken and dropped. Signals that are built already go to `client.sendSignals(signals)`. With a buffer of your own:
 
 ```typescript
 import { SignalBuffer } from '@argusxdr/sdk';
@@ -126,7 +140,7 @@ const buffer = new SignalBuffer(
 );
 
 await buffer.add(signal);
-await buffer.startAutoFlush(emitFn);
+await buffer.startAutoFlush((signals) => client.sendSignals(signals));
 
 // Monitor drops
 const drops = buffer.getDropCounter();
@@ -134,17 +148,20 @@ const drops = buffer.getDropCounter();
 
 ## Fail-Open Behavior
 
-The SDK gracefully handles Argus unavailability:
+`emitSignal` puts the signal into the buffer and returns at once. It gives `false` only if the signal is dropped, not if Argus is down.
 
-```typescript
-// If Argus is down:
-// 1. emitSignal returns false (not exception)
-// 2. Drop counter increments
-// 3. Application continues normally
+| What happens | What the SDK does |
+|---|---|
+| Argus cannot be reached, or answers 429, 502, 503 or 504 | Keeps the signals and sends them again. The waits grow from about 1 second to 1 minute and are random. `Retry-After` is honoured, up to an hour |
+| Argus refuses the signals (400, 401, 403, 413 and others) | Drops them and logs the reason once |
+| Argus refuses some signals (207) | Drops only those and logs them. Those for which it had no room are sent again |
+| The buffer is full (1000 signals or 32 MB) | Drops new signals and logs that at most once a minute |
 
-const success = await client.emitSignal(...);
-console.log(`Signal emitted: ${success}`);  // false, but no exception
-```
+**At the end of the program, call `await client.close()`.** Waiting signals do not keep Node running. Without `close()` they are lost, without a message, if the program ends while Argus is down or while a batch fills up. `process.exit()` always loses them, so close the client before it. In a serverless function, call `await client.flush()` before you return.
+
+Before `initialize()`, signals are dropped, and the console says so once.
+
+Messages go to the console and never have the key in them.
 
 ## Supported Layers
 
@@ -183,19 +200,27 @@ npm install
 npm test
 ```
 
+`tests/server.test.ts` needs a real server and is skipped without one. `sdk/tests/with_server.py` starts one:
+
+```bash
+uv run --no-project ../tests/with_server.py node node_modules/jest/bin/jest.js tests/server.test.ts
+```
+
 ## API Reference
 
 ### ArgusClient
 
 ```typescript
 class ArgusClient {
+  constructor(config?: ClientConfig)
   constructor(
     baseUrl?: string,
     appId?: string,
     appVersion?: string,
     sdkVersion?: string,
     environment?: string,
-    timeout?: number
+    timeout?: number,
+    apiKey?: string
   )
 
   async initialize(): Promise<void>
@@ -210,6 +235,10 @@ class ArgusClient {
     traceId?: string,
     parentSpanId?: string,
   ): Promise<boolean>
+
+  async sendSignals(signals: ArgusSignal[]): Promise<number>
+  async flush(timeout?: number): Promise<boolean>
+  getStats(): BufferStats
 
   setTraceId(traceId: string): void
   getTraceId(): string
@@ -254,7 +283,6 @@ All apps can be easily ported to TypeScript.
 ## Support
 
 - Issues: https://github.com/argusxdr/argus/issues
-- Docs: https://docs.argusxdr.io
 - Chat: https://discord.gg/argusxdr (community)
 
 ## License

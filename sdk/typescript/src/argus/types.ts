@@ -38,6 +38,7 @@ export interface ArgusSignal {
   timestamp: string; // ISO 8601
   duration_ms?: number;
   source: {
+    /** If empty, the app is that of the client or of the API key */
     app_id: string;
     app_version: string;
     sdk_version: string;
@@ -49,13 +50,23 @@ export interface ArgusSignal {
 
 export interface ClientConfig {
   baseUrl?: string;
+  /** Needed to send signals. It is for one app and has the scope signals:write */
+  apiKey?: string;
+  /** The app of the key. Without it the server takes the app from the key */
   appId?: string;
   appVersion?: string;
   sdkVersion?: string;
   environment?: string;
+  /** Milliseconds to wait for an answer of the server */
   timeout?: number;
+  /** How many signals can wait. More are dropped */
   bufferSize?: number;
+  /** How many signals to send in one request, at most */
+  batchSize?: number;
+  /** Seconds, unlike the other times here, to wait for a batch to fill up */
   flushInterval?: number;
+  /** Milliseconds that close() may take to send the rest */
+  closeTimeout?: number;
 }
 
 export interface BufferStats {

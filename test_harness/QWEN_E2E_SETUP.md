@@ -51,7 +51,6 @@ Production-ready validation stack for Argus XDR with Qwen 3.5 0.8B LLM instrumen
 
 ### Software Stack
 - **Python**: 3.10+
-- **Go**: 1.21+
 - **Docker Compose**: v2.0+
 - **Node.js**: 18+
 
@@ -64,24 +63,18 @@ Start the complete Argus backend stack (Go API, ClickHouse, PostgreSQL, Redis):
 ```bash
 cd /path/to/ArgusXDR
 
-# Build Go binaries
-make build
-
-# Start infrastructure with Docker Compose
-docker-compose -f deployments/docker-compose.yml up -d
+# Build and start it
+./install.sh --local
 
 # Verify services are healthy
 sleep 10
 curl http://localhost:8080/health
-curl http://localhost:3000   # Dashboard
+curl http://localhost:8080   # Dashboard
 ```
 
 **Services**:
 - API Server: `http://localhost:8080`
-- ClickHouse: `localhost:9000` (native), `http://localhost:8123` (HTTP)
-- PostgreSQL: `localhost:5432`
-- Redis: `localhost:6379`
-- Dashboard: `http://localhost:3000`
+- Dashboard: `http://localhost:8080`
 
 ### 2. Python Environment
 
@@ -117,25 +110,17 @@ Create `.env` file in `test_harness/` directory:
 ```bash
 # .env
 ARGUS_URL=http://localhost:8080
-ARGUS_API_KEY=test-api-key  # Set if authentication required
+ARGUS_API_KEY=argus_sk_...   # Of the app, see step 4
 TORCH_HOME=./models          # Local model cache
 HF_HOME=./models             # HuggingFace cache
 CUDA_VISIBLE_DEVICES=0       # GPU selection (optional)
 ```
 
-### 4. (Optional) Create API Key
+### 4. Create the API Key
 
-If running in authenticated mode:
+In the dashboard, create the app `qwen-test-harness` on the page Apps, and copy its key to `.env`.
 
-```bash
-# From Go codebase
-go run cmd/argus/main.go apikey create \
-  --name "test-harness" \
-  --app-id "qwen-test-harness" \
-  --permissions "signals:write,signals:read"
-
-# Copy the key to .env ARGUS_API_KEY
-```
+`validate_signals.py` runs SQL, for which an API key does not do. It needs `ARGUS_TOKEN`, the access token of a login as admin or analyst (it is valid for 15 minutes). To check only that signals arrive, use `bash argus-e2e-validate.sh --skip-llm` or the dashboard.
 
 ## Running the Test Harness
 
@@ -190,7 +175,7 @@ Signals emitted for:
   [L9] API Gateway (HTTP metrics)
   [L10] Application (user messages, completion)
 
-Check Argus dashboard at http://localhost:3000
+Check Argus dashboard at http://localhost:8080
 ```
 
 ### Validate Signal Capture
@@ -349,7 +334,7 @@ VALIDATION SUMMARY
 - [ ] Schema compliance passes
 
 ✅ **Dashboard**:
-- [ ] Web UI loads (`http://localhost:3000`)
+- [ ] Web UI loads (`http://localhost:8080`)
 - [ ] Signal stream updates in real-time
 - [ ] Trace view shows all layers
 - [ ] Coverage map shows L1-L10 activity
@@ -423,7 +408,7 @@ From CLAUDE.md architecture specification:
    python qwen_instrumented.py && python validate_signals.py
    ```
 
-2. **Check dashboard** at `http://localhost:3000`
+2. **Check dashboard** at `http://localhost:8080`
    - View real-time signal stream
    - Inspect individual traces
    - Check layer coverage
@@ -475,4 +460,4 @@ For issues or questions:
 1. Check validation output (`validation_results.json`)
 2. Review backend logs: `docker logs argus-api`
 3. Inspect ClickHouse: `docker exec argus-clickhouse clickhouse-client`
-4. Dashboard trace view: `http://localhost:3000`
+4. Dashboard trace view: `http://localhost:8080`

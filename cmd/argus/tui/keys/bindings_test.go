@@ -7,7 +7,7 @@ import (
 )
 
 // TestBindings_Sections_OrderAndCounts verifies that Sections() returns sections
-// in the correct order and the Global section has exactly 13 bindings.
+// in the correct order and the Global section has exactly 14 bindings.
 func TestBindings_Sections_OrderAndCounts(t *testing.T) {
 	b := keys.New()
 	sections := b.Sections()
@@ -21,10 +21,10 @@ func TestBindings_Sections_OrderAndCounts(t *testing.T) {
 		t.Errorf("sections[0].Name = %q, want %q", sections[0].Name, "Global")
 	}
 
-	// Global section must have exactly 13 bindings.
+	// Global section must have exactly 14 bindings.
 	globalCount := len(sections[0].Bindings)
-	if globalCount != 13 {
-		t.Errorf("Global section binding count = %d, want 13", globalCount)
+	if globalCount != 14 {
+		t.Errorf("Global section binding count = %d, want 14", globalCount)
 	}
 
 	// Verify expected section names in order.

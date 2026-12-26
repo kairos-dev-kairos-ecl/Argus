@@ -58,7 +58,7 @@ function SpanNode({ data, selected }: NodeProps<SpanNodeData>) {
         }}
       >
         <div style={{ fontSize: '10px', fontWeight: 700, color, letterSpacing: '0.04em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          L{span.layer} · {span.name}
+          {span.layer ? `L${span.layer}` : span.layer_name} · {span.name}
         </div>
         <div style={{ fontSize: '9px', color: '#6c757d', marginTop: '3px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
           {span.duration_ms}ms
@@ -104,7 +104,7 @@ function buildFlowGraph(spans: TraceSpan[]): { nodes: Node[]; edges: Edge[] } {
     id: span.span_id,
     type: 'spanNode',
     position: {
-      x: (span.layer - 1) * 220,
+      x: Math.max(0, span.layer - 1) * 220,
       y: (layerIdx[span.span_id] ?? 0) * 64,
     },
     data: { span },
@@ -253,7 +253,7 @@ export function TracePage() {
           {traceList.filter((id) => !traceSearch || id.toLowerCase().includes(traceSearch.toLowerCase())).map((id) => (
             <div
               key={id}
-              onClick={() => navigate(`/trace/${id}`)}
+              onClick={() => navigate(`/trace/${encodeURIComponent(id)}`)}
               style={{
                 padding: '6px 12px', fontSize: '11px', cursor: 'pointer',
                 borderBottom: 'var(--border-stark)',
@@ -291,8 +291,8 @@ export function TracePage() {
       ) : error ? (
         <div style={{
           flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
-          fontSize: '12px', color: 'var(--color-alert)', textTransform: 'uppercase', letterSpacing: '0.08em',
-        }}>
+          fontSize: '12px', color: '#FF6B4A',
+        }} role="alert">
           {error}
         </div>
       ) : (

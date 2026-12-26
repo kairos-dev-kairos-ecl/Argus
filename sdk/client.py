@@ -3,17 +3,20 @@ ArgusClient — Emit signals to Argus for detection and monitoring
 """
 
 import asyncio
-import time
+import logging
+import os
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
-from dataclasses import dataclass, asdict
+import weakref
+from typing import Any, Dict, Iterable, Optional
+from dataclasses import dataclass
 from enum import Enum
 
-import httpx
-from google.protobuf.timestamp_pb2 import Timestamp
-
+from . import _sender
+from .buffer import BufferStats
 from .gen.argus.v1 import signal_pb2
+from .signal_builder import SignalBuilder
+
+logger = logging.getLogger(__name__)
 
 
 class Layer(Enum):
@@ -52,27 +55,50 @@ class SignalContext:
 
 class ArgusClient:
     """
-    Async HTTP client for emitting signals to Argus.
+    Sends signals to Argus in the background.
+
+    Emitting puts a signal into a bounded buffer and returns at once. The signal is
+    kept and sent again while the server cannot be reached or has no room.
+
+    A thread of the client does the sending, so signals can come from any thread and
+    any event loop, or from code without one. It starts with the first signal.
 
     Usage:
-        async with ArgusClient("http://localhost:8080") as client:
+        async with ArgusClient("https://argus.example.com", api_key=key) as client:
             await client.emit_signal(
                 layer=Layer.L5_OUTPUT_DECODING,
                 category="inference.completion",
                 severity=Severity.HIGH,
                 context={...}
             )
+
+    In code that is not async, use `with` in place of `async with`, and emit_nowait,
+    flush_sync and close_sync.
+
+    Args:
+        app_id: the app that the API key is for. Without it the server takes the app
+            from the key. It refuses signals that name another
+        timeout: seconds to wait for an answer of the server
+        buffer_size: how many signals can wait. More are dropped
+        batch_size: how many signals to send in one request, at most
+        flush_interval: seconds to wait for a batch to fill up
+        close_timeout: seconds that closing may take to send the rest, also at the end of a
+            program that has not closed the client
     """
 
     def __init__(
         self,
         base_url: str = "http://localhost:8080",
-        app_id: str = "test-harness",
+        app_id: Optional[str] = None,
         app_version: str = "0.1.0",
         sdk_version: str = "0.1.0",
         environment: str = "test",
         timeout: float = 30.0,
         api_key: Optional[str] = None,
+        buffer_size: int = 1000,
+        batch_size: int = 100,
+        flush_interval: float = 0.0,
+        close_timeout: float = 5.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.app_id = app_id
@@ -80,18 +106,57 @@ class ArgusClient:
         self.sdk_version = sdk_version
         self.environment = environment
         self.timeout = timeout
-        self.api_key = api_key
+        self.api_key = _sender.check_target(self.base_url, api_key)
+        self.buffer_size = buffer_size
+        self.batch_size = batch_size
+        self.flush_interval = flush_interval
+        self.close_timeout = close_timeout
         self.instance_id = str(uuid.uuid4())[:8]
-        self.session: Optional[httpx.AsyncClient] = None
+        self._sender: Optional[_sender.Sender] = None
         self._trace_id: Optional[str] = None
 
-    async def __aenter__(self):
-        self.session = httpx.AsyncClient(timeout=self.timeout)
+    @property
+    def session(self):
+        """What sends the signals, or None before the client is opened."""
+        return self._sender
+
+    def open(self) -> "ArgusClient":
+        """Open the client without a context manager. close or close_sync closes it."""
+        if self._sender and not self._sender.closing:
+            return self
+        if not self.api_key:
+            logger.warning("Argus: there is no api_key, and the server refuses signals without one")
+        self._sender = _sender.Sender(
+            self.base_url, self.api_key, self.app_id, self.timeout,
+            self.buffer_size, self.batch_size, self.flush_interval, self.close_timeout)
+        # The thread would keep running for a client that is gone
+        weakref.finalize(self, self._sender.release).atexit = False
         return self
 
+    async def close(self, timeout: Optional[float] = None) -> None:
+        """
+        Send what is left, for close_timeout seconds or the given time at most. What
+        still waits then is lost, and logged.
+        """
+        if self._sender:
+            await self._sender.close(timeout)
+
+    def close_sync(self, timeout: Optional[float] = None) -> None:
+        """The same as close for code that is not async."""
+        if self._sender:
+            self._sender.close_sync(timeout)
+
+    async def __aenter__(self):
+        return self.open()
+
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        if self.session:
-            await self.session.aclose()
+        await self.close()
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close_sync()
 
     def set_trace_id(self, trace_id: str):
         """Set trace ID for subsequent signals"""
@@ -114,66 +179,48 @@ class ArgusClient:
         parent_span_id: Optional[str] = None,
     ) -> bool:
         """
-        Emit a signal to Argus.
+        Emit a signal to Argus. This does not wait for the server.
 
         Returns:
-            True if signal was accepted, False otherwise
+            True if the signal will be sent, False if it is dropped
         """
-        if not self.session:
-            raise RuntimeError("Client not initialized. Use 'async with' context manager.")
+        taken = self.emit_nowait(layer, category, severity, context, duration_ms, trace_id, parent_span_id)
+        # Lets the rest of the application work even if it emits in a loop
+        await asyncio.sleep(0)
+        return taken
 
-        # Build signal
-        signal_id = self._ulid()
-        trace_id = trace_id or self.get_trace_id()
-        span_id = str(uuid.uuid4())[:8]
+    def emit_nowait(
+        self,
+        layer: Layer,
+        category: str,
+        severity: Severity = Severity.INFO,
+        context: Optional[Dict[str, Any]] = None,
+        duration_ms: Optional[float] = None,
+        trace_id: Optional[str] = None,
+        parent_span_id: Optional[str] = None,
+    ) -> bool:
+        """
+        The same as emit_signal for code that is not async, in any thread.
+        """
+        sender = self._opened()
+        item = self._build(sender, layer, category, severity, context, duration_ms, trace_id, parent_span_id)
+        return item is not None and sender.add(item)
 
-        now = datetime.now(timezone.utc)
-        timestamp = Timestamp()
-        timestamp.FromDatetime(now)
+    async def send_signals(self, signals: Iterable[signal_pb2.ArgusSignal]) -> int:
+        """
+        Emit signals that are already built, such as those of SignalBuilder. Those
+        that name no app get the app_id of this client.
 
-        signal = signal_pb2.ArgusSignal(
-            signal_id=signal_id,
-            trace_id=trace_id,
-            span_id=span_id,
-            parent_span_id=parent_span_id or "",
-            layer=layer.value,
-            category=category,
-            severity=severity.value,
-            timestamp=timestamp,
-            duration_ms=duration_ms or 0.0,
-        )
-
-        # Add source info
-        source = signal_pb2.Source(
-            app_id=self.app_id,
-            app_version=self.app_version,
-            sdk_version=self.sdk_version,
-            environment=self.environment,
-            instance_id=self.instance_id,
-        )
-        signal.source.CopyFrom(source)
-
-        # Add context (layer-specific)
-        if context:
-            self._set_context(signal, layer, context)
-
-        # Serialize and emit
-        payload = signal.SerializeToString()
-
-        try:
-            headers = {"Content-Type": "application/protobuf"}
-            if self.api_key:
-                headers["Authorization"] = f"Bearer {self.api_key}"
-
-            response = await self.session.post(
-                f"{self.base_url}/v1/signals",
-                content=payload,
-                headers=headers,
-            )
-            return response.status_code in (200, 201, 202)
-        except Exception as e:
-            print(f"Error emitting signal: {e}")
-            return False
+        Returns:
+            How many of them will be sent. The others are dropped
+        """
+        sender = self._opened()
+        taken = 0
+        for signal in signals:
+            item = self._pack(sender, signal)
+            taken += item is not None and sender.add(item)
+            await asyncio.sleep(0)
+        return taken
 
     async def emit_signal_json(
         self,
@@ -186,127 +233,83 @@ class ArgusClient:
         parent_span_id: Optional[str] = None,
     ) -> bool:
         """
-        Emit a signal as JSON (for testing/debugging).
+        Send a signal and wait for the answer (for testing/debugging). The signal is
+        not kept if that fails.
+
+        Returns:
+            True if the server accepted the signal, False otherwise
         """
-        if not self.session:
-            raise RuntimeError("Client not initialized. Use 'async with' context manager.")
+        sender = self._opened()
+        item = self._build(sender, layer, category, severity, context, duration_ms, trace_id, parent_span_id)
+        return item is not None and await sender.send_once(item)
 
-        signal_id = self._ulid()
-        trace_id = trace_id or self.get_trace_id()
-        span_id = str(uuid.uuid4())[:8]
+    async def flush(self, timeout: float = 5.0) -> bool:
+        """
+        Wait until the server has answered for all signals emitted so far.
 
-        now = datetime.now(timezone.utc)
-        timestamp = Timestamp()
-        timestamp.FromDatetime(now)
+        Returns:
+            True if none of them waits any more, False after the timeout
+        """
+        return await self._opened().flush(timeout)
 
-        signal = signal_pb2.ArgusSignal(
-            signal_id=signal_id,
-            trace_id=trace_id,
-            span_id=span_id,
-            parent_span_id=parent_span_id or "",
-            layer=layer.value,
-            category=category,
-            severity=severity.value,
-            timestamp=timestamp,
-            duration_ms=duration_ms or 0.0,
-        )
+    def flush_sync(self, timeout: float = 5.0) -> bool:
+        """The same as flush for code that is not async."""
+        return self._opened().flush_sync(timeout)
 
-        source = signal_pb2.Source(
-            app_id=self.app_id,
-            app_version=self.app_version,
-            sdk_version=self.sdk_version,
-            environment=self.environment,
-            instance_id=self.instance_id,
-        )
-        signal.source.CopyFrom(source)
+    def get_stats(self) -> BufferStats:
+        """
+        How many signals were taken (total_emitted), were dropped or refused
+        (total_dropped) and still wait (buffer_size).
+        """
+        return self._sender.stats() if self._sender else BufferStats()
 
-        if context:
-            self._set_context(signal, layer, context)
+    def _opened(self) -> _sender.Sender:
+        if not self._sender:
+            raise RuntimeError("Client not initialized. Use 'async with' context manager or open().")
+        return self._sender
 
-        # Convert to JSON
-        from google.protobuf.json_format import MessageToJson
-        payload_json = MessageToJson(signal)
-
+    def _build(self, sender, layer, category, severity, context, duration_ms, trace_id, parent_span_id):
         try:
-            headers = {"Content-Type": "application/json"}
-            if self.api_key:
-                headers["Authorization"] = f"Bearer {self.api_key}"
-
-            response = await self.session.post(
-                f"{self.base_url}/v1/signals",
-                content=payload_json,
-                headers=headers,
+            number = getattr(layer, "value", layer)
+            if context and number in (5, 7, 8):
+                context = {"operation": 1, **context}
+            signal = SignalBuilder.build(
+                layer=number,
+                category=category,
+                app_id=self.app_id or "",
+                app_version=self.app_version,
+                sdk_version=self.sdk_version,
+                environment=self.environment,
+                instance_id=self.instance_id,
+                severity=getattr(severity, "value", severity),
+                duration_ms=duration_ms,
+                trace_id=trace_id or self.get_trace_id(),
+                parent_span_id=parent_span_id,
+                context=context,
             )
-            return response.status_code in (200, 201, 202)
         except Exception as e:
-            print(f"Error emitting signal: {e}")
-            return False
+            # Only the type: the text can have what the application passed
+            sender.drop("build", f"Argus: a signal could not be built ({type(e).__name__}) and is dropped")
+            return None
+        return self._pack(sender, signal)
 
-    def _set_context(self, signal: signal_pb2.ArgusSignal, layer: Layer, context: Dict[str, Any]):
-        """Set layer-specific context on signal"""
-        if layer == Layer.L3_TOKENIZER:
-            ctx = signal_pb2.ContextL3(placeholder=context.get("placeholder", ""))
-            signal.context_l3.CopyFrom(ctx)
-        elif layer == Layer.L5_OUTPUT_DECODING:
-            ctx = signal_pb2.ContextL5(
-                operation=context.get("operation", 1),
-                output_tokens=context.get("output_tokens", 0),
-                input_tokens=context.get("input_tokens", 0),
-                total_tokens=context.get("total_tokens", 0),
-                finish_reason=context.get("finish_reason", ""),
-                temperature=context.get("temperature", 0.7),
-                top_p=context.get("top_p", 1.0),
-                ttft_ms=context.get("ttft_ms", 0.0),
-                tps=context.get("tps", 0.0),
-            )
-            signal.context_l5.CopyFrom(ctx)
-        elif layer == Layer.L6_SAFETY:
-            ctx = signal_pb2.ContextL6(placeholder=context.get("placeholder", ""))
-            signal.context_l6.CopyFrom(ctx)
-        elif layer == Layer.L7_RAG_RETRIEVAL:
-            ctx = signal_pb2.ContextL7(
-                operation=context.get("operation", 1),
-                query_text=context.get("query_text", ""),
-                results_count=context.get("results_count", 0),
-                embedding_model=context.get("embedding_model", ""),
-                vector_index=context.get("vector_index", ""),
-                context_window_pct=context.get("context_window_pct", 0.0),
-            )
-            signal.context_l7.CopyFrom(ctx)
-        elif layer == Layer.L8_AGENTS:
-            ctx = signal_pb2.ContextL8(
-                operation=context.get("operation", 1),
-                tool_name=context.get("tool_name", ""),
-                tool_provider=context.get("tool_provider", ""),
-                tool_result=context.get("tool_result", ""),
-                tool_error=context.get("tool_error", ""),
-                tool_latency_ms=context.get("tool_latency_ms", 0.0),
-                step_number=context.get("step_number", 0),
-                total_steps=context.get("total_steps", 0),
-                data_flow_tags=context.get("data_flow_tags", []),
-                permissions_used=context.get("permissions_used", []),
-                permissions_requested=context.get("permissions_requested", []),
-            )
-            if "tool_arguments" in context:
-                ctx.tool_arguments.update(context["tool_arguments"])
-            signal.context_l8.CopyFrom(ctx)
-        elif layer == Layer.L10_APPLICATION:
-            ctx = signal_pb2.ContextL10(placeholder=context.get("placeholder", ""))
-            signal.context_l10.CopyFrom(ctx)
+    def _pack(self, sender, signal) -> Optional[_sender.Item]:
+        try:
+            return _sender.Item(signal.SerializeToString())
+        except Exception as e:
+            sender.drop("build", f"Argus: a signal could not be built ({type(e).__name__}) and is dropped")
+            return None
 
     @staticmethod
     def _ulid() -> str:
         """Generate a ULID-like unique ID"""
-        import time
-        timestamp_ms = int(time.time() * 1000)
-        random_part = uuid.uuid4().hex[:12].upper()
-        return f"{timestamp_ms:010d}{random_part}"
+        return SignalBuilder._ulid()
 
 
 async def main():
     """Test the client"""
-    async with ArgusClient() as client:
-        success = await client.emit_signal(
+    async with ArgusClient(api_key=os.environ.get("ARGUS_API_KEY")) as client:
+        success = await client.emit_signal_json(
             layer=Layer.L5_OUTPUT_DECODING,
             category="inference.completion",
             severity=Severity.HIGH,
@@ -318,7 +321,7 @@ async def main():
                 "finish_reason": "stop",
             }
         )
-        print(f"Signal emitted: {success}")
+        print(f"Signal accepted: {success}")
 
 
 if __name__ == "__main__":

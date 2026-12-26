@@ -6,11 +6,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
+
+	"github.com/argusxdr/argus/internal/httpx"
 )
 
 var serverCmd = &cobra.Command{
@@ -23,39 +24,26 @@ var serverCmd = &cobra.Command{
 var serverStartCmd = &cobra.Command{
 	Use:   "start",
 	Short: "Start the Argus server",
-	Long:  `Start the Argus server in the foreground or background.`,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		daemon, _ := cmd.Flags().GetBool("daemon")
-		port, _ := cmd.Flags().GetString("http-port")
-		grpcPort, _ := cmd.Flags().GetString("grpc-port")
+	Long: `Start the server with the API and the dashboard. This is the same as argus api without
+flags: the settings come from the environment and argus.yaml. It runs in the foreground
+until it is told to stop. To keep it running, use Docker Compose or a service manager;
+there are examples in the folder deployments.`,
+	Args: cobra.NoArgs,
+}
 
-		if daemon {
-			// Start in background (systemd/launchd/nohup will handle this)
-			// For development: spawn a new process and return
-			fmt.Printf("Starting Argus server in background (port %s, gRPC %s)\n", port, grpcPort)
-			fmt.Println("Use 'argus server logs' to view logs")
-			fmt.Println("Use 'argus server stop' to stop the server")
-			return nil
-		}
+// configuredURL returns where the server of this computer is, going by the settings
+// that both have. Flags of the server are not known here.
+func configuredURL() string {
+	bindFlags(apiCmd, apiFlags) // for the default
+	return httpx.LocalURL(viper.GetString("server.http.addr"))
+}
 
-		fmt.Printf("Starting Argus server (HTTP :%s, gRPC :%s)\n", port, grpcPort)
-		fmt.Println("Press Ctrl+C to stop")
-
-		// Handle graceful shutdown
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-		go func() {
-			sig := <-sigChan
-			fmt.Printf("\nReceived signal: %v\n", sig)
-			os.Exit(0)
-		}()
-
-		// Here, in production, we'd actually start the server
-		// For now, just simulate it
-		fmt.Println("Server running. Press Ctrl+C to stop.")
-		select {}
-	},
+// serverURL is configuredURL, unless cmd has the flag --http-port.
+func serverURL(cmd *cobra.Command) string {
+	if port, _ := cmd.Flags().GetString("http-port"); port != "" {
+		return "http://localhost:" + port
+	}
+	return configuredURL()
 }
 
 // server stop: stop the Argus server
@@ -64,10 +52,11 @@ var serverStopCmd = &cobra.Command{
 	Short: "Stop the Argus server",
 	Long:  `Stop the running Argus server process.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		port, _ := cmd.Flags().GetString("http-port")
+		cmd.SilenceUsage = true
+		address := serverURL(cmd)
 
 		// Try to find PID by checking health endpoint
-		healthURL := fmt.Sprintf("http://localhost:%s/health", port)
+		healthURL := address + "/health"
 		resp, err := http.Get(healthURL)
 		if err != nil {
 			return fmt.Errorf("server not responding at %s", healthURL)
@@ -75,14 +64,20 @@ var serverStopCmd = &cobra.Command{
 		resp.Body.Close()
 
 		// Try to gracefully shutdown
-		shutdownURL := fmt.Sprintf("http://localhost:%s/shutdown", port)
+		shutdownURL := address + "/shutdown"
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
 		req, _ := http.NewRequestWithContext(ctx, "POST", shutdownURL, nil)
 		client := &http.Client{Timeout: 10 * time.Second}
-		if resp, err := client.Do(req); err == nil {
-			resp.Body.Close()
+		resp, err = client.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("the server at %s is still running: it cannot be stopped over HTTP. "+
+				"Stop its process or container", address)
 		}
 
 		fmt.Println("Server stop signal sent")
@@ -94,11 +89,12 @@ var serverStopCmd = &cobra.Command{
 var serverStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Check if the Argus server is running",
-	Long:  `Check the status and health of the Argus server.`,
+	Long: `Check whether the Argus server on this computer answers, at the address it is
+configured to listen on (server.http.addr). Fails if it does not.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		port, _ := cmd.Flags().GetString("http-port")
-
-		healthURL := fmt.Sprintf("http://localhost:%s/health", port)
+		cmd.SilenceUsage = true
+		address := serverURL(cmd)
+		healthURL := address + "/health"
 		client := &http.Client{Timeout: 5 * time.Second}
 
 		resp, err := client.Get(healthURL)
@@ -110,12 +106,11 @@ var serverStatusCmd = &cobra.Command{
 
 		if resp.StatusCode == 200 {
 			fmt.Println("Server status: UP")
-			fmt.Printf("  HTTP: http://localhost:%s\n", port)
+			fmt.Printf("  HTTP: %s\n", address)
 			return nil
 		}
 
-		fmt.Printf("Server status: DEGRADED (HTTP %d)\n", resp.StatusCode)
-		return nil
+		return fmt.Errorf("the server at %s answered with status %d", healthURL, resp.StatusCode)
 	},
 }
 
@@ -167,16 +162,14 @@ var serverLogsCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(serverCmd)
 
+	serverStartCmd.RunE = runAPI
 	serverCmd.AddCommand(serverStartCmd)
-	serverStartCmd.Flags().BoolP("daemon", "d", false, "Start in background")
-	serverStartCmd.Flags().String("http-port", "9090", "HTTP listen port")
-	serverStartCmd.Flags().String("grpc-port", "4317", "gRPC listen port")
 
 	serverCmd.AddCommand(serverStopCmd)
-	serverStopCmd.Flags().String("http-port", "9090", "HTTP listen port")
+	serverStopCmd.Flags().String("http-port", "", "HTTP port, if not the configured one")
 
 	serverCmd.AddCommand(serverStatusCmd)
-	serverStatusCmd.Flags().String("http-port", "9090", "HTTP listen port")
+	serverStatusCmd.Flags().String("http-port", "", "HTTP port, if not the configured one")
 
 	serverCmd.AddCommand(serverLogsCmd)
 	serverLogsCmd.Flags().BoolP("follow", "f", false, "Follow logs (like tail -f)")

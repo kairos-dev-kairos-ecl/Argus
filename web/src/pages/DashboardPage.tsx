@@ -4,7 +4,8 @@ import type { ArgusSignal } from '../types'
 import { TimeScrubber } from '../components/dashboard/TimeScrubber'
 import type { TimeRange } from '../components/dashboard/TimeScrubber'
 import { FilterSidebar } from '../components/dashboard/FilterSidebar'
-import { createSignalSocket } from '../services/websocket'
+import { createSignalSocket, type StreamStatus } from '../services/websocket'
+import { Button } from '../components/form'
 import * as api from '../services/api'
 
 // ── Layer config ─────────────────────────────────────────────────────────────
@@ -216,50 +217,74 @@ function presetToStart(range: TimeRange): string | undefined {
   return undefined
 }
 
+/** The signals without those that come a second time. */
+function unique(signals: ArgusSignal[]): ArgusSignal[] {
+  const seen = new Set<string>()
+  return signals.filter((s) => !seen.has(s.signal_id) && seen.add(s.signal_id))
+}
+
+const STREAM_LABELS: Record<StreamStatus, { text: string; color: string }> = {
+  connecting:   { text: 'Connecting',     color: '#EAB308' },
+  open:         { text: 'Live',           color: '#22C55E' },
+  reconnecting: { text: 'Reconnecting',   color: '#EAB308' },
+  stopped:      { text: 'Stream stopped', color: '#EF4444' },
+}
+
 export function DashboardPage() {
   const [timeRange, setTimeRange] = useState<TimeRange>('15m')
   const [customFrom, setCustomFrom] = useState('')
   const [customTo, setCustomTo] = useState('')
   const [filters, setFilters] = useState<FilterState>({})
   const [signals, setSignals] = useState<ArgusSignal[]>([])
-  const [wsStatus, setWsStatus] = useState<'connecting' | 'open' | 'closed' | 'error'>('connecting')
+  const [streamStatus, setStreamStatus] = useState<StreamStatus>('connecting')
+  const [streamNumber, setStreamNumber] = useState(0) // another one opens the stream anew
+  const [gaps, setGaps] = useState(0) // how often the stream came back after a failure
+  const [loadError, setLoadError] = useState('')
   const [selectedLayer, setSelectedLayer] = useState<number | null>(null)
-  const cleanupRef = useRef<(() => void) | null>(null)
+  // What the stream brought since the last request for older signals
+  const live = useRef<ArgusSignal[]>([])
 
-  // Compute start/end for the current time range
-  const timeStart = timeRange === 'custom'
-    ? (customFrom ? new Date(customFrom).toISOString() : undefined)
-    : presetToStart(timeRange)
-  const timeEnd = timeRange === 'custom'
-    ? (customTo ? new Date(customTo).toISOString() : undefined)
-    : new Date().toISOString()
-
-  // Fetch historical signals on mount / time range / filter change
+  // Fetch older signals on mount, on a time range or filter change, and after a gap
   useEffect(() => {
+    const custom = timeRange === 'custom'
     // Skip custom fetch if from/to aren't both set
-    if (timeRange === 'custom' && (!customFrom || !customTo)) return
+    if (custom && (!customFrom || !customTo)) return
+    let outdated = false
+    live.current = []
     api.getSignals({
       limit: 200,
       layer: filters.layer,
       severity: filters.severity,
       category: filters.category,
-      start: timeStart,
-      end: timeEnd,
+      start: custom ? new Date(customFrom).toISOString() : presetToStart(timeRange),
+      end: new Date(custom ? customTo : Date.now()).toISOString(),
     }).then((res) => {
-      setSignals(res.signals ?? [])
-    }).catch(() => { /* ignore */ })
-  }, [timeRange, customFrom, customTo, filters, timeStart, timeEnd])
-
-  // WebSocket live feed
-  const handleSignal = useCallback((signal: ArgusSignal) => {
-    setSignals((prev) => [signal, ...prev].slice(0, 1000))
-  }, [])
+      if (outdated) return
+      setSignals(unique([...live.current, ...(res.signals ?? [])]))
+      setLoadError('')
+    }).catch((e) => {
+      if (!outdated) setLoadError(e instanceof Error ? e.message : 'Failed to load signals')
+    })
+    return () => { outdated = true }
+  }, [timeRange, customFrom, customTo, filters, gaps])
 
   useEffect(() => {
-    cleanupRef.current?.()
-    cleanupRef.current = createSignalSocket({ onSignal: handleSignal, onStatus: setWsStatus })
-    return () => { cleanupRef.current?.() }
-  }, [handleSignal])
+    let failed = false
+    return createSignalSocket({
+      onSignal: (signal) => {
+        live.current = [signal, ...live.current].slice(0, 1000)
+        setSignals((prev) => unique([signal, ...prev]).slice(0, 1000))
+      },
+      onStatus: (status) => {
+        setStreamStatus(status)
+        if (status === 'reconnecting') failed = true
+        if (status === 'open' && failed) {
+          failed = false
+          setGaps((n) => n + 1)
+        }
+      },
+    })
+  }, [streamNumber])
 
   // Apply client-side filters for Sankey + anomaly panel
   const filtered = signals.filter((s) => {
@@ -293,9 +318,7 @@ export function DashboardPage() {
     },
   }
 
-  const wsColor =
-    wsStatus === 'open' ? '#22C55E' :
-    wsStatus === 'connecting' ? '#EAB308' : '#EF4444'
+  const stream = STREAM_LABELS[streamStatus]
 
   const sankeyOption = buildSankeyOption(filtered, selectedLayer)
 
@@ -315,8 +338,14 @@ export function DashboardPage() {
           onCustomChange={(from, to) => { setCustomFrom(from); setCustomTo(to) }}
         />
         <div style={{ flex: 1 }} />
-        <div style={{ padding: '0 16px', fontSize: '11px', color: wsColor, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-          ● {wsStatus.toUpperCase()}
+        {loadError && (
+          <div role="alert" style={{ padding: '0 16px', fontSize: '12px', color: '#FF6B4A' }}>{loadError}</div>
+        )}
+        {streamStatus === 'stopped' && (
+          <Button kind="plain" onClick={() => setStreamNumber((n) => n + 1)}>Reconnect</Button>
+        )}
+        <div role="status" style={{ padding: '0 16px', fontSize: '12px', color: stream.color, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+          <span aria-hidden="true">● </span><span>{stream.text}</span>
         </div>
       </div>
 
@@ -339,7 +368,7 @@ export function DashboardPage() {
             display: 'flex', alignItems: 'center', gap: '16px', flexShrink: 0,
           }}>
             <span>SIGNAL FLOW  L1 → L10</span>
-            <span style={{ color: 'var(--color-text)' }}>{filtered.length} SIGNALS</span>
+            <span style={{ color: 'var(--color-text)' }}>{filtered.length === 1 ? '1 signal' : `${filtered.length} signals`}</span>
             {selectedLayer !== null && (
               <span style={{ color: LAYER_COLORS[selectedLayer] }}>
                 LAYER {selectedLayer} SELECTED

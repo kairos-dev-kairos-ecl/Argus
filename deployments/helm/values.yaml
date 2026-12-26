@@ -3,11 +3,11 @@
 # Replica counts for different subsystems
 replicaCount:
   ingest: 2  # Horizontal scaling for ingest workload
-  api: 1     # Typically only one API replica (stateless query)
+  api: 1     # More need a volume that several nodes can write to
 
 # Container image settings
 image:
-  repository: argusxdr/argus
+  repository: ghcr.io/kairos-dev-kairos-ecl/argus
   pullPolicy: IfNotPresent
   tag: "latest"
 
@@ -17,6 +17,24 @@ service:
   grpcPort: 5001
   httpPort: 8080
   annotations: {}
+
+# The address that users open, such as https://argus.example.com, and the addresses of the
+# proxies in front of Argus. See "Behind a proxy" in docs/configuration.md
+publicUrl: ""
+trustedProxies: []
+
+# An existing service account. Empty: the default one of the namespace
+serviceAccount:
+  create: false
+  name: ""
+
+# The keys that sign logins and encrypt MFA secrets, which the api creates at its first
+# start. Without them users with MFA cannot log in, so include the volume in backups.
+# Its file system must support hard links. The volume outlives an uninstall
+persistence:
+  existingClaim: ""
+  storageClass: ""  # empty: the default one of the cluster
+  size: 1Gi
 
 # Resource requests and limits
 resources:
@@ -45,48 +63,40 @@ affinity: {}
 
 # Storage backend configuration
 storage:
+  # A secret of yours in place of the passwords below, with the keys
+  # ARGUS_DATABASE_POSTGRES_DSN, ARGUS_DATABASE_CLICKHOUSE_DSN, ARGUS_REDIS_PASSWORD and,
+  # for the SQL page, ARGUS_DATABASE_CLICKHOUSE_QUERY_DSN
+  existingSecret: ""
+
   # ClickHouse for signals time-series
   clickhouse:
-    enabled: true
     addr: "clickhouse:9000"
     database: "default"
     username: "default"
     password: ""
-    maxConns: 10
-    dialTimeout: 5s
+    # Of the user argus_query, which deployments/clickhouse/users.d/argus.xml creates.
+    # Without it there is no SQL page
+    queryPassword: ""
 
-  # PostgreSQL for config, auth, rules
+  # PostgreSQL for users, rules, incidents
   postgres:
-    enabled: true
     host: "postgres"
     port: 5432
     database: "argus"
     username: "argus"
-    password: "argus"
+    password: ""  # required
     sslMode: "disable"
-    maxConns: 20
-    minConns: 5
 
-  # Redis for ephemeral state
+  # Redis for rate limits and duplicate alerts
   redis:
-    enabled: true
     addr: "redis:6379"
     password: ""
-    db: 0
 
 # Ingest configuration
 ingest:
   queueCapacity: 100000
   batchSize: 500
   flushInterval: 2s
-  maxGrpcMessageBytes: 10485760  # 10MB
-  maxHttpBodyBytes: 4194304      # 4MB
-  authCacheTtl: 5m
-
-# Logging configuration
-logging:
-  level: "info"
-  format: "json"
 
 # Pod disruption budget (optional)
 podDisruptionBudget:

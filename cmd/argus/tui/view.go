@@ -5,6 +5,7 @@ import (
 
 	"github.com/argusxdr/argus/cmd/argus/tui/components"
 	"github.com/argusxdr/argus/cmd/argus/tui/theme"
+	"github.com/argusxdr/argus/cmd/argus/tui/transport"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -17,8 +18,7 @@ func (m *AppModel) View() string {
 	header := m.renderHeader()
 
 	// Build status bar.
-	host := "localhost"
-	left := fmt.Sprintf("argus@%s", host)
+	left := fmt.Sprintf("argus@%s", transport.Host(m.baseURL))
 	center := m.screenTitle()
 	right := m.authStatus()
 	statusBar := m.statusBar.Render(left, center, right)
@@ -27,7 +27,7 @@ func (m *AppModel) View() string {
 	// Provides a consistent reminder of the most common global keys.
 	var hintLine string
 	if m.current != ScreenLogin {
-		hintLine = theme.Subtle.Render("[?] help  [q] quit  [1-6] screens")
+		hintLine = theme.Subtle.Render("[?] help  [L] sign out  [q] quit  [1-6] screens")
 	}
 
 	// Compose: header + screen + hint line (operator only) + status bar.

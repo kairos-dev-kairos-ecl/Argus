@@ -1,199 +1,67 @@
 # Configuration Reference — Argus XDR
 
-Argus is configured through a YAML file (`argus.yaml` by default) with full environment-variable override support. This document covers every configuration option, its default, and its effect.
+Settings come from flags, environment variables and a file, in this order: a flag wins over a variable, and a variable over the file. With Docker Compose, set them in `.env`: see [Docker Compose](#docker-compose).
+
+The file is `argus.yaml` in `/etc/argus`, the current folder or `./config`, or the one that `--config` names. Argus runs without a file.
 
 ---
 
-## Config File Location
+## All settings
 
-By default, Argus looks for `argus.yaml` in the current working directory. Override with the `--config` flag:
+`argus api` is the server with the API and the dashboard. `argus server start` and `argus web` are the same. `argus ingest` receives signals over gRPC, HTTP and OTLP, and nothing else.
 
-```bash
-./argus server --config /etc/argus/argus.yaml
-```
+| In `argus.yaml` | Environment variable | Default | What it is |
+|---|---|---|---|
+| `server.http.addr` | `ARGUS_SERVER_HTTP_ADDR` | `localhost:8080` | Address of the API and the dashboard |
+| `server.grpc.addr` | only the flag `--grpc-addr` | `localhost:5001` | gRPC, only `argus ingest` |
+| `server.metrics.addr` | `ARGUS_SERVER_METRICS_ADDR` | `127.0.0.1:9091`, `argus ingest`: `127.0.0.1:9092` | [Metrics](#metrics), without a login |
+| `server.public_url` | `ARGUS_SERVER_PUBLIC_URL` | | The address that users open. See [Behind a proxy](#behind-a-proxy) |
+| `server.trusted_proxies` | `ARGUS_SERVER_TRUSTED_PROXIES` (separated by commas) | | Addresses of the proxies in front of Argus |
+| `server.data_dir` | `ARGUS_SERVER_DATA_DIR` | `~/.argus/data` | Where the server keeps the [keys](#production) that it creates |
+| `database.postgres.dsn` | `ARGUS_DATABASE_POSTGRES_DSN` | | Required. `postgres://user:password@host:5432/argus?sslmode=disable` |
+| `database.postgres.retry_for` | `ARGUS_DATABASE_POSTGRES_RETRY_FOR` | `60s` | How long to try to connect at the start |
+| `database.clickhouse.dsn` | `ARGUS_DATABASE_CLICKHOUSE_DSN` | `localhost:9000` | `clickhouse://user:password@host:9000/default`, native protocol |
+| `database.clickhouse.query_dsn` | `ARGUS_DATABASE_CLICKHOUSE_QUERY_DSN` | | The same for the user `argus_query`. Without it there is no [SQL page](#the-sql-page) |
+| `redis.addr` | `ARGUS_REDIS_ADDR` | `localhost:6379` | |
+| `redis.password` | `ARGUS_REDIS_PASSWORD` | | |
+| `detection.rules_dir` | `ARGUS_DETECTION_RULES_DIR` | `internal/rules/built-in` | Folder with the built-in rules |
+| `auth.session.idle_timeout` | `ARGUS_AUTH_SESSION_IDLE_TIMEOUT` | `12h` | A login ends when it was not used for this long, at least `5m` |
+| `auth.session.max_lifetime` | `ARGUS_AUTH_SESSION_MAX_LIFETIME` | `168h` | It ends after this long in any case |
+| `auth.breach_check.url` | `ARGUS_AUTH_BREACH_CHECK_URL` | `https://api.pwnedpasswords.com/range/` | See [Passwords](#passwords) |
+| `kairos.endpoint`, `kairos.timeout` | `ARGUS_KAIROS_ENDPOINT`, `ARGUS_KAIROS_TIMEOUT` | off, `500ms` | An external policy engine |
+| `ingest.queue.capacity` | only the flag `--queue-capacity` | `100000` | Signals that can wait, only `argus ingest` |
+| `storage.batch.size` | only the flag `--batch-size` | `500` | Signals per insert into ClickHouse, only `argus ingest` |
+| `storage.batch.interval` | only the flag `--batch-interval` | `2s` | How long to wait for that many, only `argus ingest` |
+| `logging.dev` | only the flag `--dev` | `false` | More verbose logs. `argus api` then also allows requests from the Vite server |
+| | `ARGUS_JWT_PRIVATE_KEY_PEM`, `ARGUS_MFA_ENCRYPTION_KEY` | created | See [Secrets](#production) |
 
----
+`argus api --help` and `argus ingest --help` list the flags. The passwords of Redis and the two keys have none, since other users of a computer can see command lines.
 
-## Full Config Reference
+The same as a file:
 
 ```yaml
-# argus.yaml
-
 server:
-  # gRPC server listen address
-  grpc_addr: "localhost:5001"
-  # HTTP server listen address (REST API + dashboard)
-  http_addr: "localhost:8080"
-  # The address that users open: scheme and host, no path. Set it if that is https.
-  # See "Behind a proxy"
-  public_url: ""   # such as "https://argus.example.com"
-  # Addresses and ranges of the proxies in front of Argus, and of nothing else
-  trusted_proxies: []   # such as ["10.0.0.5", "fd00:1::/64"]
-  metrics:
-    # Where Prometheus metrics are served, without a login. See "Metrics"
-    addr: "127.0.0.1:9091"   # argus ingest: 127.0.0.1:9092
-  # HTTP read/write timeout
-  read_timeout:  "30s"
-  write_timeout: "60s"
-
-storage:
-  clickhouse:
-    # Native protocol address (not HTTP)
-    addr:     "localhost:9000"
-    database: "default"
-    username: "default"
-    password: ""
-    # Connection pool
-    max_open_conns:  10
-    max_idle_conns:  5
-    conn_max_lifetime: "10m"
-    # Query/dial timeouts
-    dial_timeout:  "5s"
-    read_timeout:  "60s"
-    write_timeout: "10s"
-    # Compression (lz4 or zstd recommended for production)
-    compression: "lz4"
-
+  http:
+    addr: "0.0.0.0:8080"
+  public_url: "https://argus.example.com"
+  trusted_proxies: ["10.0.0.5"]
+database:
   postgres:
-    dsn: "postgres://argus:argus@localhost:5432/argus?sslmode=disable"
-    max_conns:  20
-    min_conns:   5
-    max_conn_lifetime: "30m"
-    max_conn_idle_time: "5m"
-
-  redis:
-    addr:     "localhost:6379"
-    password: ""
-    db:       0
-    # Connection pool
-    pool_size:    10
-    min_idle_conns: 2
-    # Timeouts
-    dial_timeout:  "5s"
-    read_timeout:  "3s"
-    write_timeout: "3s"
-
-ingest:
-  # Internal signal queue capacity
-  queue_capacity: 100000
-  # ClickHouse batch writer settings
-  batch_size:     500
-  flush_interval: "2s"
-  # Max message sizes
-  max_grpc_message_bytes: 10485760   # 10MB
-  max_http_body_bytes:    4194304    # 4MB
-  # Worker pool size (0 = GOMAXPROCS × 2)
-  worker_count: 0
-
-detection:
-  # Directory containing YAML rule files
-  rules_dir: "internal/rules/built-in"
-  # How often to reload rules from disk
-  reload_interval: "60s"
-  # Enable/disable detection engine entirely
-  enabled: true
-
-baseline:
-  # Async computation interval
-  compute_interval: "10m"
-  # Minimum samples before a baseline is computed
-  min_samples: 100
-  # Redis TTL for cached profiles
-  cache_ttl: "5m"
-  # PostgreSQL retention for stored profiles
-  profile_retention: "30d"
-
-auth:
-  session:
-    # A login ends when it was not used for this long (at least 5m) ...
-    idle_timeout: "12h"
-    # ... and in any case after this long
-    max_lifetime: "168h"
-  # MFA
-  mfa_issuer: "ArgusXDR"
-  # New passwords need 15 characters, at most 72 bytes, and must not be known from
-  # a breach. This service is asked with the first 5 characters of the SHA-1 hash.
-  # If it does not answer, the password is accepted and a warning logged. It can be
-  # a mirror with the same API; https:// is required except on this machine.
-  # The host is logged at startup if it is not this one.
-  # Environment: ARGUS_AUTH_BREACH_CHECK_URL
-  breach_check:
-    url: "https://api.pwnedpasswords.com/range/"
-
-notify:
-  # Notification dispatcher settings
-  slack:
-    webhook_url:  ""
-    channel:      "#argus-alerts"
-    enabled:      false
-  pagerduty:
-    routing_key:  ""
-    enabled:      false
-  email:
-    smtp_host:    "localhost"
-    smtp_port:    25
-    from_address: "argus@example.com"
-    enabled:      false
-  webhook:
-    url:          ""
-    timeout:      "10s"
-    enabled:      false
-
-logging:
-  # Log level: debug, info, warn, error
-  level:  "info"
-  # Output format: json (production) or console (development)
-  format: "json"
-  # Destination: stdout or a file path
-  output: "stdout"
-
+    dsn: "postgres://argus:PASSWORD@localhost:5432/argus?sslmode=disable"
+  clickhouse:
+    dsn: "clickhouse://argus:PASSWORD@localhost:9000/default"
+redis:
+  addr: "localhost:6379"
+  password: "PASSWORD"
 ```
 
----
+### Passwords
 
-## Environment Variable Overrides
-
-Every config key can be overridden with an environment variable prefixed `ARGUS_`. Key separators become underscores:
-
-| Config key | Environment variable |
-|------------|---------------------|
-| `server.http_addr` | `ARGUS_SERVER_HTTP_ADDR` |
-| `server.grpc_addr` | `ARGUS_SERVER_GRPC_ADDR` |
-| `storage.clickhouse.addr` | `ARGUS_STORAGE_CLICKHOUSE_ADDR` |
-| `storage.clickhouse.password` | `ARGUS_STORAGE_CLICKHOUSE_PASSWORD` |
-| `storage.postgres.dsn` | `ARGUS_STORAGE_POSTGRES_DSN` |
-| `storage.redis.addr` | `ARGUS_STORAGE_REDIS_ADDR` |
-| `storage.redis.password` | `ARGUS_STORAGE_REDIS_PASSWORD` |
-| `ingest.queue_capacity` | `ARGUS_INGEST_QUEUE_CAPACITY` |
-| `ingest.batch_size` | `ARGUS_INGEST_BATCH_SIZE` |
-| `server.public_url` | `ARGUS_SERVER_PUBLIC_URL` |
-| `server.trusted_proxies` | `ARGUS_SERVER_TRUSTED_PROXIES` (separated by commas) |
-| `server.metrics.addr` | `ARGUS_SERVER_METRICS_ADDR` |
-| `server.data_dir` | `ARGUS_SERVER_DATA_DIR` |
-| `database.postgres.dsn` | `ARGUS_DATABASE_POSTGRES_DSN` |
-| `database.postgres.retry_for` | `ARGUS_DATABASE_POSTGRES_RETRY_FOR` |
-| `auth.session.idle_timeout` | `ARGUS_AUTH_SESSION_IDLE_TIMEOUT` |
-| `auth.session.max_lifetime` | `ARGUS_AUTH_SESSION_MAX_LIFETIME` |
-| `logging.level` | `ARGUS_LOGGING_LEVEL` |
-
-Environment variables take precedence over the config file.
+New passwords need 15 characters, at most 72 bytes, and must not be known from a breach. The service at `auth.breach_check.url` is asked with the first 5 characters of the SHA-1 hash. If it does not answer, the password is accepted and a warning logged. It can be a mirror with the same API; `https://` is required except on this machine.
 
 ---
 
 ## Secrets Management
-
-### Development
-
-For local development, put credentials in `argus.yaml.local` (gitignored):
-
-```yaml
-# argus.yaml.local — NOT committed to git
-storage:
-  postgres:
-    dsn: "postgres://argus:dev-password@localhost:5432/argus?sslmode=disable"
-  redis:
-    password: "dev-redis-password"
-```
 
 ### Production
 
@@ -249,19 +117,70 @@ All addresses of an IPv6 /64 count as one client. Over the limit the answer is 4
 
 ---
 
-## Docker Compose Configuration
+## Docker Compose
 
-The included `docker-compose.yml` pre-configures the full stack for development. Key overrides:
+`docker-compose.yml` runs Argus with PostgreSQL, ClickHouse and Redis. It needs Docker Engine 28 or later and 8 GB of memory. The settings and passwords are in `.env` next to it; `.env.example` describes all of them. Without the passwords Compose refuses to start.
+
+- `install.sh` (Linux, macOS) and `install.ps1` (Windows) download a release, write `.env` with random passwords that only you can read, and start Argus. Run them again to update: they never change an existing `.env`. The files are in `~/.argus`.
+- In a clone, `./install.sh --local` builds and starts what is in the clone. With `--env-only` it only writes `.env`.
+
+What can be reached by default: the dashboard with the API on port 8080, PostgreSQL and Redis, all from this computer only. ClickHouse has no port at all, since the queries of users can make it open connections. It is on a network of its own, from which it reaches neither the internet nor this computer. To look into it: `docker compose exec clickhouse sh -c 'clickhouse-client -u "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD"'`. For development, `docker-compose.dev.yml` opens it to this computer.
+
+Back up the volumes `argus_postgres_data` (users, rules, incidents), `argus_clickhouse_data` (signals) and `argus_argus_data` (keys: without them users with MFA cannot log in), and `.env`.
+
+**Changing passwords.** For ClickHouse, Redis and the SQL page, change `.env` and run `docker compose up -d`. PostgreSQL keeps the password with which its volume was created, so tell it the new one first. This command asks for it:
+
+```bash
+docker compose exec postgres psql -U argus -c '\password'
+```
+
+**Memory.** The costliest queries that the SQL page allows can take up to 5 GB in ClickHouse, together with what it stores at that time. `CLICKHOUSE_MEMORY` (default `6g`) is the most it can have. If it needs more, the kernel stops it, Docker starts it again, and signals of that moment can be lost. To give it much less, also turn the SQL page off, in `docker-compose.override.yml`:
 
 ```yaml
 services:
   argus-server:
     environment:
-      - ARGUS_STORAGE_CLICKHOUSE_ADDR=clickhouse:9000
-      - ARGUS_STORAGE_POSTGRES_DSN=postgres://argus:argus@postgres:5432/argus
-      - ARGUS_STORAGE_REDIS_ADDR=redis:6379
-      - ARGUS_LOGGING_LEVEL=debug
+      ARGUS_DATABASE_CLICKHOUSE_QUERY_DSN: ""
 ```
+
+### Opening Argus to a network
+
+Do not just change `ARGUS_BIND`: passwords and keys would cross the network unencrypted. Put a proxy with https on the same computer, and leave `ARGUS_BIND` at `127.0.0.1`.
+
+1. Give the network of Argus a fixed address in `docker-compose.override.yml`. Take a range that you do not use elsewhere:
+
+   ```yaml
+   networks:
+     default:
+       ipam:
+         config:
+           - subnet: 172.31.250.0/24
+             gateway: 172.31.250.1
+   ```
+
+2. Set in `.env`:
+
+   ```bash
+   ARGUS_PUBLIC_URL=https://argus.example.com
+   ARGUS_TRUSTED_PROXIES=172.31.250.1
+   ```
+
+3. Run `docker compose down`, then `docker compose up -d --wait`.
+4. Point the proxy to `http://127.0.0.1:8080`. It must pass on WebSockets and append the address of the client to `X-Forwarded-For`. With Caddy this is all:
+
+   ```
+   argus.example.com {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+Why the gateway: whatever connects to a published port from the same computer reaches Argus with the address of the Docker gateway. So Argus has to believe `X-Forwarded-For` from there, or all users share one allowance of 5 logins a minute, and one of them can lock out the others.
+
+This is safe only as long as the port is bound to `127.0.0.1`. **Never trust the gateway with another `ARGUS_BIND`.** Docker Desktop gives the gateway address to clients from the network too, and Linux to some of them, so anybody could forge their address.
+
+If you must open the port itself, in a network that you trust: `ARGUS_BIND=0.0.0.0`, `ARGUS_PUBLIC_URL=http://` and the address that users type, and no trusted proxies. On Linux Argus then sees the addresses of other computers. With Docker Desktop they all count as one client. Docker opens published ports past the rules of `ufw` and `firewalld`.
+
+Until the first admin exists, the setup page asks for a code that is only in the log of the server, also when others can reach it.
 
 ---
 
@@ -330,49 +249,12 @@ The server does not start if the address is invalid or in use.
 
 ---
 
-## Performance Tuning
+## The SQL page
 
-### Ingest throughput
+Users with the role admin or analyst can query signals with SQL. The queries run as the ClickHouse user `argus_query`, which can only read the signal table. `deployments/clickhouse/users.d/argus.xml` creates that user; Docker Compose does so by itself. The page is off if `database.clickhouse.query_dsn` is not set.
 
-Default settings handle ~10K signals/sec sustained on modern hardware. To increase throughput:
+- One `SELECT` at a time. Refused are `FORMAT`, `INTO OUTFILE`, `SETTINGS`, `WITH TOTALS` (use `ROLLUP`), query parameters, two columns of the same name, and functions that read from files, other servers or other tables.
+- A query gets 200 MB of memory, all queries of the user together 600 MB, and at most 5000 rows are returned. `SELECT *` with `ORDER BY` can need more than that: name the columns, or add a small `LIMIT`. To sort a `UNION`, put it into a subquery.
+- NaN and infinity are returned as null, decimals as text, and whole numbers above 2^53 are rounded.
 
-```yaml
-ingest:
-  queue_capacity: 200000   # Increase buffer for burst traffic
-  batch_size: 1000         # Larger batches → fewer ClickHouse round-trips
-  flush_interval: "5s"     # Longer interval → larger average batch
-  worker_count: 16         # More pipeline workers (watch CPU)
-```
-
-### ClickHouse connection pool
-
-For high ingestion rates, increase the connection pool:
-
-```yaml
-storage:
-  clickhouse:
-    max_open_conns: 20
-    max_idle_conns: 10
-```
-
----
-
-## CLI Flags
-
-Most config options can also be passed as CLI flags. Flags override environment variables which override the config file.
-
-```bash
-./argus server \
-  --config argus.yaml \
-  --http-addr 0.0.0.0:8080 \
-  --grpc-addr 0.0.0.0:5001 \
-  --clickhouse-dsn clickhouse://localhost:9000/default \
-  --postgres-dsn "postgres://argus:argus@localhost:5432/argus" \
-  --queue-capacity 100000 \
-  --batch-size 500 \
-  --batch-interval 2s \
-  --log-level info \
-  --log-format json
-```
-
-Run `./argus server --help` for the complete flag list.
+Before you change the version of ClickHouse, run the test `TestQueryFunctions_MatchTheServer`: a new version can bring functions that reach the network or files.

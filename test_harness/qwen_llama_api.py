@@ -11,6 +11,7 @@ Requires:
   - Python SDK dependencies (httpx, psutil, etc.)
 """
 
+import os
 import asyncio
 import time
 import uuid
@@ -130,6 +131,7 @@ class ArgusQwenHarness:
         self.argus_client = ArgusClient(
             base_url=self.argus_url,
             app_id=self.app_id,
+            api_key=os.environ.get("ARGUS_API_KEY"),
         )
         await self.argus_client.__aenter__()
 

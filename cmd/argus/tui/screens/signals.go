@@ -3,17 +3,19 @@
 // Cross-screen contract: Enter=open, Esc=back, /=filter, r=refresh, ?=help (global), q=quit (global)
 //
 // Local bindings (compliant with contract):
-//   /        — open filter
-//   enter    — open trace for selected signal
-//   p        — pause/resume live stream (screen-specific, no contract conflict)
-//   r        — refresh signal list (compliant: r=refresh)
+//
+//	/        — open filter
+//	enter    — open trace for selected signal
+//	p        — pause/resume live stream (screen-specific, no contract conflict)
+//	r        — refresh signal list (compliant: r=refresh)
 package screens
 
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
-	"time"
+	"unicode/utf8"
 
 	"github.com/argusxdr/argus/cmd/argus/tui/api"
 	"github.com/argusxdr/argus/cmd/argus/tui/components"
@@ -33,13 +35,10 @@ type SignalLoadedMsg struct {
 	Err     error
 }
 
-// SignalReceivedMsg is emitted by the WS client on each incoming signal.
-type SignalReceivedMsg struct {
-	Signal api.Signal
+// SignalStreamMsg carries what the live stream has received.
+type SignalStreamMsg struct {
+	api.StreamBatch
 }
-
-// SignalPollMsg triggers a polling refresh when WS is unavailable.
-type SignalPollMsg struct{}
 
 // SignalOpenTraceMsg is emitted when the user presses Enter on a signal row.
 // The root AppModel handles this by switching to the Trace screen.
@@ -54,20 +53,23 @@ const maxSignalRows = 1000
 //
 // Layout:
 //
-//	┌─ Live Signals ──────────────────── 1,247 signals · WS connected ─┐
+//	┌─ Live Signals ──────────────────── 1,247 signals · live ──────────┐
 //	│ TIME      LAYER  SEV   TRACE        APP         CATEGORY          │
 //	│ 10:42:13  [L7]   HI    abc123…      qwen-prod   prompt_injection  │
 //	└──────────────────────────────────────────────────────────────────┘
 //	 [/] filter  [Enter] open trace  [p] pause  [r] refresh  [?] help
 type SignalsModel struct {
 	apiClient  *api.Client
-	wsClient   *api.WSClient
+	stream     *api.Stream // nil without a server
+	live       api.StreamStatus
+	liveReason string       // why it is not live
+	skipped    int          // signals that came too fast to show
 	signals    []api.Signal // newest first, capped at maxSignalRows
+	shown      []api.Signal // those that match the filter, as in the table
 	table      components.Table
 	filter     textinput.Model
 	filterMode bool
 	paused     bool
-	wsLive     bool
 	loading    bool
 	spinner    spinner.Model
 	err        string
@@ -134,12 +136,30 @@ func (m SignalsModel) fetchSignals() tea.Cmd {
 	}
 }
 
-// pollCmd schedules a polling tick after 2 seconds (used when WS is unavailable).
-func pollCmd() tea.Cmd {
-	return tea.Tick(2*time.Second, func(_ time.Time) tea.Msg {
-		return SignalPollMsg{}
-	})
+// StartStream opens the live stream. Call CloseStream when the session is over.
+func (m SignalsModel) StartStream() (SignalsModel, tea.Cmd) {
+	if m.apiClient == nil {
+		return m, nil
+	}
+	m.CloseStream()
+	m.stream, m.live, m.liveReason = m.apiClient.OpenStream(), api.StreamConnecting, ""
+	return m, m.nextBatch()
 }
+
+// CloseStream ends the live stream, if there is one.
+func (m SignalsModel) CloseStream() {
+	if m.stream != nil {
+		m.stream.Close()
+	}
+}
+
+func (m SignalsModel) nextBatch() tea.Cmd {
+	stream := m.stream
+	return func() tea.Msg { return SignalStreamMsg{stream.Next()} }
+}
+
+// CapturesKeys reports whether every key goes to a text field.
+func (m SignalsModel) CapturesKeys() bool { return m.filterMode }
 
 // Update handles messages.
 func (m SignalsModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -149,11 +169,16 @@ func (m SignalsModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // UpdateSignals is the type-safe update method used by AppModel and tests.
 func (m SignalsModel) UpdateSignals(msg tea.Msg) (SignalsModel, tea.Cmd) {
+	m, cmd := m.update(msg)
+	fitTable(&m.table, m.height, m.top(), signalHints)
+	return m, cmd
+}
+
+func (m SignalsModel) update(msg tea.Msg) (SignalsModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.table = components.NewTable(signalTableColumns, m.buildRows())
 		return m, nil
 
 	case tea.KeyMsg:
@@ -170,29 +195,33 @@ func (m SignalsModel) UpdateSignals(msg tea.Msg) (SignalsModel, tea.Cmd) {
 			m.err = msg.Err.Error()
 			return m, nil
 		}
-		m.signals = msg.Signals
-		m.table = components.NewTable(signalTableColumns, m.buildRows())
+		m.err = ""
+		m.signals = mergeSignals(msg.Signals, m.signals)
+		m.rebuild()
 		return m, nil
 
-	case SignalReceivedMsg:
-		if !m.paused {
-			m.signals = appendSignal(m.signals, msg.Signal)
-			m.table = components.NewTable(signalTableColumns, m.buildRows())
+	case SignalStreamMsg:
+		m.live, m.liveReason = msg.Status, msg.Reason
+		if !m.paused && len(msg.Signals) > 0 {
+			m.skipped += msg.Skipped
+			m.signals = prependSignals(m.signals, msg.Signals)
+			m.rebuild()
 		}
-		return m, nil
-
-	case SignalPollMsg:
-		if !m.wsLive {
-			return m, tea.Batch(m.fetchSignals(), pollCmd())
+		var cmds []tea.Cmd
+		if msg.Status != api.StreamEnded && m.stream != nil {
+			cmds = append(cmds, m.nextBatch())
 		}
-		return m, nil
+		if msg.Resumed && !m.paused {
+			cmds = append(cmds, m.fetchSignals()) // what was missed
+		}
+		return m, tea.Batch(cmds...)
 	}
 
 	// Delegate to filter input when active.
 	if m.filterMode {
 		var cmd tea.Cmd
 		m.filter, cmd = m.filter.Update(msg)
-		m.table = components.NewTable(signalTableColumns, m.buildRows())
+		m.rebuild()
 		return m, cmd
 	}
 
@@ -212,7 +241,7 @@ func (m SignalsModel) handleKey(msg tea.KeyMsg) (SignalsModel, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.filter, cmd = m.filter.Update(msg)
-		m.table = components.NewTable(signalTableColumns, m.buildRows())
+		m.rebuild()
 		return m, cmd
 	}
 
@@ -223,25 +252,31 @@ func (m SignalsModel) handleKey(msg tea.KeyMsg) (SignalsModel, tea.Cmd) {
 		return m, textinput.Blink
 
 	case "enter":
-		row := m.table.SelectedRow()
-		if len(row) > 3 {
-			traceID := row[3]
-			if traceID != "" && traceID != "—" {
-				return m, func() tea.Msg {
-					return SignalOpenTraceMsg{TraceID: traceID}
-				}
+		if i := m.table.Cursor(); i >= 0 && i < len(m.shown) && m.shown[i].TraceID != "" {
+			traceID := m.shown[i].TraceID
+			return m, func() tea.Msg {
+				return SignalOpenTraceMsg{TraceID: traceID}
 			}
 		}
 		return m, nil
 
 	case "p":
 		m.paused = !m.paused
+		if !m.paused {
+			return m, m.fetchSignals() // what came meanwhile
+		}
 		return m, nil
 
 	case "r":
 		m.loading = true
 		m.err = ""
-		return m, tea.Batch(m.fetchSignals(), m.spinner.Tick)
+		cmds := []tea.Cmd{m.fetchSignals(), m.spinner.Tick}
+		if m.live == api.StreamEnded {
+			var start tea.Cmd
+			m, start = m.StartStream()
+			cmds = append(cmds, start)
+		}
+		return m, tea.Batch(cmds...)
 	}
 
 	t, cmd := m.table.Update(msg)
@@ -249,21 +284,67 @@ func (m SignalsModel) handleKey(msg tea.KeyMsg) (SignalsModel, tea.Cmd) {
 	return m, cmd
 }
 
-// appendSignal prepends s to signals and trims to maxSignalRows.
-func appendSignal(signals []api.Signal, s api.Signal) []api.Signal {
-	result := make([]api.Signal, 0, len(signals)+1)
-	result = append(result, s)
-	result = append(result, signals...)
-	if len(result) > maxSignalRows {
-		result = result[:maxSignalRows]
+// prependSignals puts batch, which is oldest first, before signals and trims the
+// result to maxSignalRows.
+func prependSignals(signals, batch []api.Signal) []api.Signal {
+	result := make([]api.Signal, 0, len(signals)+len(batch))
+	for _, s := range slices.Backward(batch) {
+		result = append(result, s)
 	}
-	return result
+	result = append(result, signals...)
+	return result[:min(len(result), maxSignalRows)]
 }
 
-// buildRows converts the filtered signal list to table rows.
-func (m SignalsModel) buildRows() []table.Row {
+// signalKey tells signals apart as the server does: an ID alone need not be unique.
+type signalKey struct {
+	id, app string
+	layer   int
+	time    int64
+}
+
+func keyOf(s api.Signal) signalKey {
+	return signalKey{s.ID, s.Source.AppID, s.Layer, s.Timestamp.UnixNano()}
+}
+
+// mergeSignals joins what the server has stored with what the stream has brought. It
+// takes some seconds until a signal of the stream is stored.
+func mergeSignals(stored, streamed []api.Signal) []api.Signal {
+	seen := map[signalKey]bool{}
+	var result []api.Signal
+	for _, s := range slices.Concat(stored, streamed) {
+		if k := keyOf(s); !seen[k] {
+			seen[k] = true
+			result = append(result, s)
+		}
+	}
+	slices.SortStableFunc(result, func(a, b api.Signal) int { return b.Timestamp.Compare(a.Timestamp.Time) })
+	return result[:min(len(result), maxSignalRows)]
+}
+
+// rebuild fills the table. The same signal stays selected, unless it is the first
+// row, which follows the newest.
+func (m *SignalsModel) rebuild() {
+	cursor := m.table.Cursor()
+	var selected *signalKey
+	if cursor > 0 && cursor < len(m.shown) {
+		k := keyOf(m.shown[cursor])
+		selected = &k
+	}
+	rows := m.buildRows()
+	m.table.SetRows(rows)
+	cursor = 0
+	if selected != nil {
+		cursor = max(0, slices.IndexFunc(m.shown, func(s api.Signal) bool { return keyOf(s) == *selected }))
+	}
+	m.table.SetCursor(cursor)
+}
+
+// buildRows converts the signals that match the filter to table rows, and keeps them
+// in shown.
+func (m *SignalsModel) buildRows() []table.Row {
 	filterText := strings.ToLower(m.filter.Value())
 	var rows []table.Row
+	m.shown = nil
 
 	for _, s := range m.signals {
 		if filterText != "" {
@@ -272,6 +353,7 @@ func (m SignalsModel) buildRows() []table.Row {
 				continue
 			}
 		}
+		m.shown = append(m.shown, s)
 
 		ts := s.Timestamp.Format("15:04:05")
 		layer := fmt.Sprintf("[L%d]", s.Layer)
@@ -285,53 +367,53 @@ func (m SignalsModel) buildRows() []table.Row {
 	return rows
 }
 
-// View renders the signals screen.
-func (m SignalsModel) View() string {
-	var sb strings.Builder
-
-	// Header info line.
-	connStatus := "WS connected"
-	if !m.wsLive {
-		connStatus = "POLLING"
+// connection says whether the list is live.
+func (m SignalsModel) connection() string {
+	status := map[api.StreamStatus]string{
+		api.StreamConnecting: "connecting…", api.StreamLive: "live",
+		api.StreamRetrying: "not live, connecting again", api.StreamEnded: "not live, [r] to connect",
+	}[m.live]
+	if m.liveReason != "" {
+		status += " (" + truncStr(m.liveReason, 80) + ")"
 	}
 	if m.paused {
-		connStatus += " · PAUSED"
+		status += " · PAUSED"
 	}
-	count := fmt.Sprintf("%d signals · %s", len(m.signals), connStatus)
-	header := theme.Emphasis.Render("Live Signals") + "  " + theme.Muted.Render(count)
-	sb.WriteString(header)
-	sb.WriteString("\n\n")
+	if m.skipped > 0 {
+		status += fmt.Sprintf(" · %d skipped", m.skipped)
+	}
+	return status
+}
 
+const signalHints = "[/] filter  [enter] open trace  [p] pause  [r] refresh  [?] help"
+
+// top returns what is above the table.
+func (m SignalsModel) top() string {
+	count := fmt.Sprintf("%d signals · %s", len(m.signals), m.connection())
+	top := theme.Emphasis.Render("Live Signals") + "  " + theme.Muted.Render(count) + "\n\n"
 	if m.loading {
-		sb.WriteString(m.spinner.View() + " loading…")
-		return theme.Panel.Render(sb.String())
+		return top
 	}
-
-	if m.err != "" {
-		sb.WriteString(theme.ErrorText.Render("Error: " + m.err))
-		sb.WriteString("\n")
-		sb.WriteString(theme.Muted.Render("[r] retry"))
-		return theme.Panel.Render(sb.String())
+	if m.err != "" { // the live stream can work without the storage
+		top += errorText(m.err, m.width) + "\n" + theme.Muted.Render("[r] retry") + "\n\n"
 	}
-
 	if m.filterMode || m.filter.Value() != "" {
-		label := theme.Muted.Render("filter: ")
-		sb.WriteString(label + m.filter.View())
-		sb.WriteString("\n\n")
+		top += theme.Muted.Render("filter: ") + m.filter.View() + "\n\n"
 	}
+	return top
+}
 
-	if len(m.signals) == 0 {
-		sb.WriteString(theme.Subtle.Render("No signals — press [r] to refresh or wait for WS stream"))
-		return theme.Panel.Render(sb.String())
+// View renders the signals screen.
+func (m SignalsModel) View() string {
+	switch {
+	case m.loading:
+		return theme.Panel.Render(m.top() + m.spinner.View() + " loading…")
+	case len(m.signals) == 0 && m.err != "":
+		return theme.Panel.Render(strings.TrimRight(m.top(), "\n"))
+	case len(m.signals) == 0:
+		return theme.Panel.Render(m.top() + theme.Subtle.Render("No signals — press [r] to refresh, or wait for new ones"))
 	}
-
-	sb.WriteString(m.table.View())
-	sb.WriteString("\n")
-
-	hints := "[/] filter  [enter] open trace  [p] pause  [r] refresh  [?] help"
-	sb.WriteString(theme.Muted.Render(hints))
-
-	return sb.String()
+	return m.top() + m.table.View() + "\n" + theme.Muted.Render(signalHints)
 }
 
 // Title returns the screen name.
@@ -362,10 +444,7 @@ func abbreviateSeverity(s string) string {
 	case "LOW":
 		return "LO"
 	default:
-		if len(s) > 4 {
-			return s[:4]
-		}
-		return s
+		return string([]rune(s)[:min(4, utf8.RuneCountInString(s))])
 	}
 }
 
@@ -389,18 +468,20 @@ func abbreviateSeverityInt(n int) string {
 }
 
 func shortID(id string) string {
-	if len(id) <= 8 {
+	if utf8.RuneCountInString(id) <= 8 {
 		return id
 	}
-	return id[:8] + "…"
+	return string([]rune(id)[:8]) + "…"
 }
 
+// truncStr cuts between characters, never within one: the bytes that remained could
+// be a command to a terminal.
 func truncStr(s string, max int) string {
-	if len(s) <= max {
+	if utf8.RuneCountInString(s) <= max {
 		return s
 	}
 	if max <= 1 {
 		return "…"
 	}
-	return s[:max-1] + "…"
+	return string([]rune(s)[:max-1]) + "…"
 }

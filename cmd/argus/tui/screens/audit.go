@@ -3,20 +3,21 @@
 // Cross-screen contract: Enter=open, Esc=back, /=filter, r=refresh, ?=help (global), q=quit (global)
 //
 // Local bindings (admin-only):
-//   u        — activate user email filter input [DEVIATION: subordinate to /; 'u' is screen-specific shortcut]
-//   a        — activate action filter input [DEVIATION: subordinate to /; 'a' is screen-specific shortcut]
-//   /        — toggle between user filter input and no-filter (compliant: /=filter)
-//   r        — refresh audit log (compliant: r=refresh)
-//   up/down  — scroll viewport (navigation, no contract conflict)
+//
+//	u        — activate user email filter input [DEVIATION: subordinate to /; 'u' is screen-specific shortcut]
+//	a        — activate action filter input [DEVIATION: subordinate to /; 'a' is screen-specific shortcut]
+//	/        — toggle between user filter input and no-filter (compliant: /=filter)
+//	r        — refresh audit log (compliant: r=refresh)
+//	up/down  — scroll viewport (navigation, no contract conflict)
 package screens
 
 import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/argusxdr/argus/cmd/argus/tui/api"
-	"github.com/argusxdr/argus/cmd/argus/tui/components"
 	"github.com/argusxdr/argus/cmd/argus/tui/theme"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -115,16 +116,9 @@ func (m AuditModel) fetchAudit() tea.Cmd {
 		return func() tea.Msg { return AuditLoadedMsg{} }
 	}
 	client := m.apiClient
-	userFilter := m.userFilter.Value()
-	actionFilter := m.actionFilter.Value()
 	return func() tea.Msg {
-		path := "/api/v1/audit?limit=500"
-		if userFilter != "" {
-			path += "&user=" + userFilter
-		}
-		if actionFilter != "" {
-			path += "&action=" + actionFilter
-		}
+		// The server has no filters for this list; applyFilters does it here
+		const path = "/api/v1/audit?limit=500"
 		var resp struct {
 			Entries []api.AuditEntry `json:"entries"`
 		}
@@ -134,6 +128,9 @@ func (m AuditModel) fetchAudit() tea.Cmd {
 		return AuditLoadedMsg{Entries: resp.Entries}
 	}
 }
+
+// CapturesKeys reports whether every key goes to a text field.
+func (m AuditModel) CapturesKeys() bool { return m.activeFilter != auditFilterNone }
 
 // Update implements tea.Model.
 func (m AuditModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -147,7 +144,7 @@ func (m AuditModel) UpdateAudit(msg tea.Msg) (AuditModel, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		m.viewport = viewport.New(msg.Width-4, msg.Height-10)
+		m.viewport = viewport.New(max(msg.Width-4, 1), max(msg.Height-12, 1))
 		if len(m.filtered) > 0 {
 			m.viewport.SetContent(m.renderEntries())
 		}
@@ -164,6 +161,7 @@ func (m AuditModel) UpdateAudit(msg tea.Msg) (AuditModel, tea.Cmd) {
 			m.err = msg.Err.Error()
 			return m, nil
 		}
+		m.err = ""
 		m.entries = msg.Entries
 		m.filtered = m.applyFilters()
 		m.viewport.SetContent(m.renderEntries())
@@ -284,10 +282,9 @@ func (m AuditModel) renderEntries() string {
 
 	var sb strings.Builder
 	for _, e := range m.filtered {
-		// Timestamp is an RFC3339 string; extract HH:MM:SS for display.
-		ts := e.Timestamp
-		if len(ts) >= 19 {
-			ts = ts[11:19] // "2006-01-02T15:04:05Z" → "15:04:05"
+		ts := "?"
+		if at, err := time.Parse(time.RFC3339, e.Timestamp); err == nil {
+			ts = at.Format("15:04:05")
 		}
 		user := truncStr(e.ActorEmailStr(), 22)
 		action := truncStr(e.Action, 20)
@@ -320,7 +317,7 @@ func (m AuditModel) View() string {
 	}
 
 	if m.err != "" {
-		sb.WriteString(theme.ErrorText.Render("Error: " + m.err))
+		sb.WriteString(errorText(m.err, m.width))
 		sb.WriteString("\n")
 		sb.WriteString(theme.Muted.Render("[r] retry"))
 		return theme.Panel.Render(sb.String())
@@ -357,9 +354,7 @@ func (m AuditModel) View() string {
 	sb.WriteString("\n\n")
 
 	// Viewport.
-	vpView := components.NewViewport(m.width-4, m.height-12)
-	vpView.SetContent(m.renderEntries())
-	sb.WriteString(vpView.View())
+	sb.WriteString(m.viewport.View())
 
 	sb.WriteString("\n")
 	sb.WriteString(theme.Muted.Render("[↑↓] scroll  [u] filter user  [a] filter action  [r] refresh  [?] help"))

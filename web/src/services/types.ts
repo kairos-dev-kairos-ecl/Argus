@@ -80,6 +80,8 @@ export interface TraceSpan {
   duration_ms: number
   /** Numeric layer 1-10 matching --color-layer-l{n} CSS variables */
   layer: number
+  /** As the server names it, such as L5_OUTPUT */
+  layer_name: string
   category: string
   prompt?: string
   response?: string

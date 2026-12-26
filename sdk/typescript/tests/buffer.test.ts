@@ -138,6 +138,17 @@ describe('SignalBuffer', () => {
     expect(buffer.getStats().bufferSize).toBe(1);
   });
 
+  test('should stay bounded while it flushes', async () => {
+    const signal = { signal_id: 'a' } as ArgusSignal;
+    await buffer.add(signal);
+    await buffer.add(signal);
+    await buffer.flush(async () => {
+      expect(await buffer.add(signal)).toBe(false);
+      throw new Error('Emit failed');
+    });
+    expect(buffer.getStats().bufferSize).toBe(2);
+  });
+
   test('should support auto flush', async () => {
     const signal: ArgusSignal = {
       signal_id: 'signal-1',
@@ -207,11 +218,9 @@ describe('SignalBuffer', () => {
     await buffer.add(signal);
     await buffer.add(signal); // Should be dropped
 
-    let emittedSignal: ArgusSignal | null = null;
+    const emitted: ArgusSignal[] = [];
     const mockEmit = async (signals: ArgusSignal[]) => {
-      if (signals.length > 0) {
-        emittedSignal = signals[0];
-      }
+      emitted.push(...signals);
     };
 
     await buffer.emitDropCounterSignal(
@@ -223,7 +232,7 @@ describe('SignalBuffer', () => {
       'instance-1',
     );
 
-    expect(emittedSignal).toBeDefined();
-    expect(emittedSignal?.category).toBe('sdk.drop_counter');
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].category).toBe('sdk.drop_counter');
   });
 });

@@ -5,7 +5,7 @@ import { sql as sqlLanguage } from '@codemirror/lang-sql'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { autocompletion, type CompletionContext } from '@codemirror/autocomplete'
 import { keymap } from '@codemirror/view'
-import axios from 'axios'
+import { apiClient } from '../lib/axios-client'
 
 interface QueryEditorProps {
   sql: string
@@ -31,7 +31,7 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({ sql, onChange, onExecu
     const loadSchema = async () => {
       try {
         setSchemaLoading(true)
-        const response = await axios.get('/api/v1/schema/signals')
+        const response = await apiClient.get('/schema/signals')
         setSchema(response.data || {})
       } catch (error) {
         console.error('Failed to load schema:', error)

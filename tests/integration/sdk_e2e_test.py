@@ -5,12 +5,14 @@ Verifies that signals emitted by SDKs reach ClickHouse and are queryable.
 """
 
 import asyncio
+import os
 import pytest
 import sys
 import time
+from pathlib import Path
 from typing import List
 
-sys.path.insert(0, '/c/Users/Drupad/ArgusXDR')
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from sdk import ArgusClient, Layer, Severity, observe
 
@@ -23,7 +25,7 @@ class TestPythonSDKE2E:
         """Initialize Argus client"""
         client = ArgusClient(
             base_url="http://localhost:8080",
-            app_id="sdk-e2e-test",
+            api_key=os.environ["ARGUS_API_KEY"],
             app_version="1.0.0",
             environment="test",
         )
@@ -230,21 +232,25 @@ class TestFailOpenBehavior:
     """Test fail-open behavior when Argus is unreachable"""
 
     @pytest.mark.asyncio
-    async def test_unreachable_server_returns_false(self):
-        """Emitting to unreachable server returns False, not exception"""
+    async def test_unreachable_server_does_not_raise(self):
+        """The signal is kept, and only a client that waits for the answer gets False"""
         client = ArgusClient(
             base_url="http://unreachable-server:19999",
             app_id="fail-open-test",
         )
         await client.__aenter__()
 
-        # Should return False, not raise exception
-        success = await client.emit_signal(
+        assert await client.emit_signal(
             layer=Layer.L5_OUTPUT_DECODING,
             category="test.fail_open",
-        )
+        ) is True
+        assert await client.flush(timeout=0.2) is False
+        assert client.get_stats().buffer_size == 1
 
-        assert success is False
+        assert await client.emit_signal_json(
+            layer=Layer.L5_OUTPUT_DECODING,
+            category="test.fail_open",
+        ) is False
 
         await client.__aexit__(None, None, None)
 

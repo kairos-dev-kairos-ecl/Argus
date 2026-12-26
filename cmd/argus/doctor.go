@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -132,9 +133,10 @@ func checkArgusAPI() bool {
 	defer cancel()
 
 	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", "localhost:9090")
+	addr := strings.TrimPrefix(configuredURL(), "http://")
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		fmt.Printf("\n  → Argus API unreachable at localhost:9090\n")
+		fmt.Printf("\n  → Argus API unreachable at %s\n", addr)
 		return false
 	}
 	conn.Close()

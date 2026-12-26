@@ -8,7 +8,7 @@ import { Layer, Severity, ArgusSignal } from '../src/argus/types';
 
 describe('Fail-Open Behavior', () => {
   test('should emit signal with null client gracefully', async () => {
-    const client = new ArgusClient('http://unreachable:9999');
+    const client = new ArgusClient({ baseUrl: 'http://unreachable:9999', closeTimeout: 100 });
     await client.initialize();
 
     // Should not throw
@@ -19,6 +19,7 @@ describe('Fail-Open Behavior', () => {
     );
 
     expect(typeof result).toBe('boolean');
+    await client.close();
   });
 
   test('buffer should drop signal when full', async () => {
@@ -86,10 +87,11 @@ describe('Fail-Open Behavior', () => {
   });
 
   test('should handle connection timeout gracefully', async () => {
-    const client = new ArgusClient('http://192.0.2.0', 'test-app'); // Non-routable address
+    const client = new ArgusClient({ baseUrl: 'http://192.0.2.0', appId: 'test-app', closeTimeout: 100 }); // Non-routable address
     await client.initialize();
 
-    // Should timeout gracefully and return false, not throw
+    // Should keep the signal and return at once, not wait or throw
+    const start = Date.now();
     const result = await client.emitSignal(
       Layer.L5_OUTPUT_DECODING,
       'test.signal',
@@ -98,7 +100,9 @@ describe('Fail-Open Behavior', () => {
       100,
     );
 
-    expect(result).toBe(false);
+    expect(result).toBe(true);
+    expect(Date.now() - start).toBeLessThan(1000);
+    await client.close();
   });
 
   test('middleware should handle missing client', () => {

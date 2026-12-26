@@ -76,7 +76,7 @@ func TestSignalsModel_SignalReceived_AppendedWhenNotPaused(t *testing.T) {
 	m.paused = false
 
 	sig := api.Signal{ID: "s1", Layer: 3, Timestamp: api.ProtoTime{Time: time.Now()}}
-	updated, _ := m.UpdateSignals(SignalReceivedMsg{Signal: sig})
+	updated, _ := m.UpdateSignals(SignalStreamMsg{api.StreamBatch{Status: api.StreamLive, Signals: []api.Signal{sig}}})
 	assert.Len(t, updated.signals, 1)
 }
 
@@ -86,7 +86,7 @@ func TestSignalsModel_SignalReceived_IgnoredWhenPaused(t *testing.T) {
 	m.paused = true
 
 	sig := api.Signal{ID: "s1", Layer: 3, Timestamp: api.ProtoTime{Time: time.Now()}}
-	updated, _ := m.UpdateSignals(SignalReceivedMsg{Signal: sig})
+	updated, _ := m.UpdateSignals(SignalStreamMsg{api.StreamBatch{Status: api.StreamLive, Signals: []api.Signal{sig}}})
 	assert.Empty(t, updated.signals)
 }
 
@@ -96,7 +96,7 @@ func TestSignalsModel_MaxSignalRows(t *testing.T) {
 		signals[i] = api.Signal{ID: "s", Layer: 1, Timestamp: api.ProtoTime{Time: time.Now()}}
 	}
 	newSig := api.Signal{ID: "new", Layer: 2, Timestamp: api.ProtoTime{Time: time.Now()}}
-	result := appendSignal(signals, newSig)
+	result := prependSignals(signals, []api.Signal{newSig})
 	assert.Len(t, result, maxSignalRows, "should cap at maxSignalRows")
 	assert.Equal(t, "new", result[0].ID, "newest signal should be first")
 }

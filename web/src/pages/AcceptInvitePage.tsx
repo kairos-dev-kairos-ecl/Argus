@@ -2,41 +2,15 @@ import { useState, useEffect } from 'react'
 import { useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useAuthStore } from '../stores/auth'
 import { getInvite, acceptInvite } from '../services/iam-service'
+import { Button, ErrorMessage, Field } from '../components/form'
+import { MIN_PASSWORD_CHARS, passwordProblem } from '../lib/utils'
 import backdropUrl from '../assets/backdrop.png'
-
-const inputStyle: React.CSSProperties = {
-  width: '100%',
-  marginTop: '6px',
-  padding: '8px 10px',
-  background: 'var(--color-background)',
-  border: 'var(--border-stark)',
-  color: 'var(--color-text)',
-  fontFamily: 'var(--font-mono)',
-  fontSize: '13px',
-  boxSizing: 'border-box',
-  outline: 'none',
-}
-
-const labelStyle: React.CSSProperties = {
-  fontSize: '11px',
-  color: 'var(--color-muted)',
-  textTransform: 'uppercase' as const,
-  letterSpacing: '0.06em',
-  display: 'block',
-  marginTop: '12px',
-}
-
-const readonlyStyle: React.CSSProperties = {
-  ...inputStyle,
-  color: 'var(--color-muted)',
-  cursor: 'default',
-}
 
 export function AcceptInvitePage() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const token = searchParams.get('token') ?? ''
-  const { setAccessToken, setUser } = useAuthStore()
+  const { setAccessToken } = useAuthStore()
 
   const [validating, setValidating] = useState(true)
   const [invite, setInvite] = useState<{ email: string; role: string } | null>(null)
@@ -71,32 +45,15 @@ export function AcceptInvitePage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!displayName.trim()) { setError('Display name required'); return }
-    if (password.length < 8) { setError('Password must be at least 8 characters'); return }
-    if (password !== confirmPassword) { setError('Passwords do not match'); return }
+    const problem = passwordProblem(password, confirmPassword)
+    if (problem) { setError(problem); return }
 
     setSubmitting(true)
     setError(null)
     try {
       const res = await acceptInvite(token, { display_name: displayName, password })
 
-      if (res.access_token) {
-        setAccessToken(res.access_token)
-        try {
-          const payload = JSON.parse(atob(res.access_token.split('.')[1]))
-          setUser({
-            id: payload.sub,
-            email: payload.email,
-            display_name: payload.name,
-            role: payload.role,
-            permissions: payload.permissions ?? [],
-            status: 'active',
-            created_at: new Date(payload.iat * 1000).toISOString(),
-          } as any)
-        } catch {
-          // JWT decode failed — proceed anyway
-        }
-      }
-
+      if (res.access_token) setAccessToken(res.access_token)
       navigate('/')
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to accept invite')
@@ -155,14 +112,14 @@ export function AcceptInvitePage() {
           </div>
           <Link
             to="/login"
-            style={{ fontSize: '11px', color: 'var(--color-muted)', textDecoration: 'none', textTransform: 'uppercase', letterSpacing: '0.06em' }}
+            style={{ fontSize: '11px', color: '#A0A0A0', textDecoration: 'none', textTransform: 'uppercase', letterSpacing: '0.06em' }}
           >
             ← LOGIN
           </Link>
         </div>
 
         {validating && (
-          <div style={{ color: 'var(--color-muted)', fontSize: '12px', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+          <div style={{ color: '#A0A0A0', fontSize: '12px', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
             VALIDATING INVITE LINK...
           </div>
         )}
@@ -172,7 +129,7 @@ export function AcceptInvitePage() {
             <div style={{ padding: '12px 14px', border: '1px solid var(--color-alert)', color: 'var(--color-alert)', fontSize: '12px', marginBottom: '20px', lineHeight: 1.6 }}>
               {invalidReason}
             </div>
-            <p style={{ fontSize: '12px', color: 'var(--color-muted)', lineHeight: 1.5 }}>
+            <p style={{ fontSize: '12px', color: '#A0A0A0', lineHeight: 1.5 }}>
               If you believe this is an error, contact your administrator to resend the invitation.
             </p>
             <Link
@@ -196,80 +153,17 @@ export function AcceptInvitePage() {
 
         {!validating && invite && (
           <form onSubmit={handleSubmit}>
-            <p style={{ fontSize: '12px', color: 'var(--color-muted)', marginBottom: '4px', lineHeight: 1.5 }}>
+            <p style={{ fontSize: '12px', color: '#A0A0A0', marginBottom: '4px', lineHeight: 1.5 }}>
               You've been invited to join Argus XDR. Set your display name and password to create your account.
             </p>
 
-            <div>
-              <label style={labelStyle}>EMAIL</label>
-              <input type="email" value={invite.email} readOnly style={readonlyStyle} />
-            </div>
-            <div>
-              <label style={labelStyle}>ROLE</label>
-              <input type="text" value={invite.role.toUpperCase()} readOnly style={readonlyStyle} />
-            </div>
-            <div>
-              <label style={labelStyle}>DISPLAY NAME</label>
-              <input
-                type="text"
-                value={displayName}
-                onChange={e => setDisplayName(e.target.value)}
-                placeholder="Your name"
-                required
-                autoFocus
-                style={inputStyle}
-              />
-            </div>
-            <div>
-              <label style={labelStyle}>PASSWORD <span style={{ fontWeight: 'normal', color: 'var(--color-muted)' }}>(min 8 chars)</span></label>
-              <input
-                type="password"
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                required
-                autoComplete="new-password"
-                style={inputStyle}
-              />
-            </div>
-            <div>
-              <label style={labelStyle}>CONFIRM PASSWORD</label>
-              <input
-                type="password"
-                value={confirmPassword}
-                onChange={e => setConfirmPassword(e.target.value)}
-                required
-                autoComplete="new-password"
-                style={inputStyle}
-              />
-            </div>
-
-            {error && (
-              <div style={{ marginTop: '12px', color: 'var(--color-alert)', fontSize: '11px', textTransform: 'uppercase' }}>
-                ERROR: {error}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting}
-              style={{
-                marginTop: '20px',
-                padding: '10px 20px',
-                border: '1px solid var(--color-primary)',
-                color: submitting ? 'var(--color-muted)' : 'var(--color-primary)',
-                borderColor: submitting ? 'var(--color-muted)' : 'var(--color-primary)',
-                background: 'transparent',
-                fontFamily: 'var(--font-mono)',
-                fontSize: '12px',
-                textTransform: 'uppercase',
-                letterSpacing: '0.06em',
-                cursor: submitting ? 'not-allowed' : 'pointer',
-                opacity: submitting ? 0.5 : 1,
-                width: '100%',
-              }}
-            >
-              {submitting ? 'CREATING ACCOUNT...' : 'CREATE ACCOUNT →'}
-            </button>
+            <Field label="Email" type="email" value={invite.email} readOnly />
+            <Field label="Role" value={invite.role} readOnly />
+            <Field label="Display name" value={displayName} onChange={e => setDisplayName(e.target.value)} placeholder="Your name" required autoFocus autoComplete="name" />
+            <Field label={`Password (min ${MIN_PASSWORD_CHARS} characters)`} type="password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete="new-password" />
+            <Field label="Confirm password" type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} required autoComplete="new-password" />
+            <ErrorMessage>{error}</ErrorMessage>
+            <Button type="submit" disabled={submitting}>{submitting ? 'Creating account...' : 'Create account →'}</Button>
           </form>
         )}
       </div>

@@ -123,10 +123,10 @@ func TestMemoryLimiter_Concurrent(t *testing.T) {
 func TestFallbackLimiter_ThereAndBack(t *testing.T) {
 	mr := miniredis.RunT(t)
 	core, logs := observer.New(zap.InfoLevel)
-	l := NewFallbackLimiter(mr.Addr(), zap.New(core))
+	l := NewFallbackLimiter(mr.Addr(), "", zap.New(core))
 	t.Cleanup(func() { _ = l.Close() })
 	l.retry = int64(200 * time.Millisecond)
-	other := NewFallbackLimiter(mr.Addr(), zap.NewNop())
+	other := NewFallbackLimiter(mr.Addr(), "", zap.NewNop())
 	t.Cleanup(func() { _ = other.Close() })
 
 	for range 3 {
@@ -164,7 +164,7 @@ func TestFallbackLimiter_FrozenRedis(t *testing.T) {
 			}
 		}
 	}()
-	l := NewFallbackLimiter(ln.Addr().String(), zap.NewNop())
+	l := NewFallbackLimiter(ln.Addr().String(), "", zap.NewNop())
 	t.Cleanup(func() { _ = l.Close() })
 
 	began := time.Now()
@@ -243,4 +243,15 @@ func TestFallbackLimiter_RedisDecidesWhenMemoryIsNotExact(t *testing.T) {
 	l := &FallbackLimiter{local: local, log: zap.NewNop(), timeout: time.Second,
 		shared: limiterFunc(func(context.Context) (bool, int, error) { return true, 0, nil })}
 	assert.True(t, ask(t, l, "a"))
+}
+
+func TestFallbackLimiter_Password(t *testing.T) {
+	mr := miniredis.RunT(t)
+	mr.RequireAuth("secret")
+	l := NewFallbackLimiter(mr.Addr(), "secret", zap.NewNop())
+	defer l.Close()
+	allowed, _, err := l.Allow(context.Background(), "k", 1, time.Minute)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	require.NotEmpty(t, mr.Keys(), "Redis has not counted it")
 }

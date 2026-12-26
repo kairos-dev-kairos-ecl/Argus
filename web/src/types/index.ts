@@ -70,7 +70,7 @@ export interface User {
   display_name: string
   role: 'admin' | 'analyst' | 'viewer'
   permissions: string[]
-  status: 'active' | 'suspended' | 'pending_invite'
+  status: 'active' | 'suspended' | 'pending_invite' | 'deactivated'
   last_login_at?: string
   created_at: string
 }

@@ -3,19 +3,22 @@
 // Cross-screen contract: Enter=open, Esc=back, /=filter, r=refresh, ?=help (global), q=quit (global)
 //
 // Local bindings (admin-only):
-//   i        — open invite user modal [DEVIATION: screen-specific, no contract conflict]
-//   d        — deactivate selected user [DEVIATION: screen-specific, no contract conflict]
-//   r        — refresh user list (compliant: r=refresh)
+//
+//	i        — open invite user modal [DEVIATION: screen-specific, no contract conflict]
+//	d        — deactivate selected user [DEVIATION: screen-specific, no contract conflict]
+//	r        — refresh user list (compliant: r=refresh)
 //
 // In invite modal:
-//   tab      — switch between email/role fields [DEVIATION: tab captured locally for field focus]
-//   enter    — submit invite (compliant: enter=confirm)
-//   esc      — cancel invite (compliant: esc=back)
+//
+//	tab      — switch between email/role fields [DEVIATION: tab captured locally for field focus]
+//	enter    — submit invite (compliant: enter=confirm)
+//	esc      — cancel invite (compliant: esc=back)
 package screens
 
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/argusxdr/argus/cmd/argus/tui/api"
@@ -36,9 +39,10 @@ type UsersLoadedMsg struct {
 
 // UserActionResultMsg carries the result of an IAM action.
 type UserActionResultMsg struct {
-	Action string // "invite" | "deactivate" | "role"
-	UserID string
-	Err    error
+	Action    string // "invite" | "deactivate"
+	UserID    string
+	InviteURL string // whoever has it can create the account, so it goes nowhere but on the screen
+	Err       error
 }
 
 // usersMode identifies the current interaction mode.
@@ -78,22 +82,24 @@ var usersTableColumns = []table.Column{
 //
 // Admin-only: non-admin users see "ACCESS DENIED" and cannot use this screen.
 type UsersModel struct {
-	apiClient    *api.Client
-	currentRole  string // role of the logged-in operator
-	users        []api.User
-	table        components.Table
-	loading      bool
-	spinner      spinner.Model
-	err          string
-	mode         usersMode
+	apiClient   *api.Client
+	currentRole string // role of the logged-in operator
+	users       []api.User
+	table       components.Table
+	loading     bool
+	spinner     spinner.Model
+	err         string
+	mode        usersMode
 	// Invite form.
-	inviteEmail  textinput.Model
-	inviteRole   textinput.Model
+	inviteEmail   textinput.Model
+	inviteRole    textinput.Model
 	inviteFocused inviteField
 	// Confirm deactivate.
 	confirmUserID string
 	confirmModal  components.Modal
-	statusMsg    string
+	statusMsg     string
+	inviteURL     string // shown until the next refresh
+	width, height int    // of the window
 }
 
 // NewUsersModel creates the users screen.
@@ -158,10 +164,13 @@ func (m UsersModel) sendInvite(email, role string) tea.Cmd {
 	client := m.apiClient
 	return func() tea.Msg {
 		body := map[string]string{"email": email, "role": role}
-		if err := client.Post(context.Background(), "/api/v1/users/invite", body, nil); err != nil {
+		var created struct {
+			InviteURL string `json:"invite_url"`
+		}
+		if err := client.Post(context.Background(), "/api/v1/users/invite", body, &created); err != nil {
 			return UserActionResultMsg{Action: "invite", Err: err}
 		}
-		return UserActionResultMsg{Action: "invite"}
+		return UserActionResultMsg{Action: "invite", InviteURL: created.InviteURL}
 	}
 }
 
@@ -173,12 +182,15 @@ func (m UsersModel) deactivateUser(userID string) tea.Cmd {
 	}
 	client := m.apiClient
 	return func() tea.Msg {
-		if err := client.Delete(context.Background(), fmt.Sprintf("/api/v1/users/%s", userID)); err != nil {
+		if err := client.Delete(context.Background(), "/api/v1/users/"+url.PathEscape(userID)); err != nil {
 			return UserActionResultMsg{Action: "deactivate", UserID: userID, Err: err}
 		}
 		return UserActionResultMsg{Action: "deactivate", UserID: userID}
 	}
 }
+
+// CapturesKeys reports whether every key goes to a text field or a question.
+func (m UsersModel) CapturesKeys() bool { return m.mode != usersModeNormal }
 
 // Update implements tea.Model.
 func (m UsersModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -188,7 +200,17 @@ func (m UsersModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // UpdateUsers is the type-safe update method.
 func (m UsersModel) UpdateUsers(msg tea.Msg) (UsersModel, tea.Cmd) {
+	m, cmd := m.update(msg)
+	fitTable(&m.table, m.height, m.top(), m.bottom())
+	return m, cmd
+}
+
+func (m UsersModel) update(msg tea.Msg) (UsersModel, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		return m, nil
+
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
@@ -200,8 +222,9 @@ func (m UsersModel) UpdateUsers(msg tea.Msg) (UsersModel, tea.Cmd) {
 			m.err = msg.Err.Error()
 			return m, nil
 		}
+		m.err = ""
 		m.users = msg.Users
-		m.table = components.NewTable(usersTableColumns, m.buildRows())
+		m.table.SetRows(m.buildRows())
 		return m, nil
 
 	case UserActionResultMsg:
@@ -211,15 +234,20 @@ func (m UsersModel) UpdateUsers(msg tea.Msg) (UsersModel, tea.Cmd) {
 		}
 		switch msg.Action {
 		case "invite":
-			m.statusMsg = "Invite sent"
+			// The server sends no mail
+			m.statusMsg = "Invite created. Give this link to the user, and to nobody else:"
+			m.inviteURL = msg.InviteURL
 			m.mode = usersModeNormal
+			m.inviteEmail.Reset()
+			m.inviteRole.Reset()
+			m.inviteEmail.Blur()
+			m.inviteRole.Blur()
 			// Refresh list.
 			return m, m.fetchUsers()
 		case "deactivate":
 			m.statusMsg = "User deactivated"
 			m.mode = usersModeNormal
-			m.users = removeUser(m.users, msg.UserID)
-			m.table = components.NewTable(usersTableColumns, m.buildRows())
+			return m, m.fetchUsers() // they stay in the list, with another status
 		}
 		return m, nil
 
@@ -289,10 +317,6 @@ func (m UsersModel) handleKey(msg tea.KeyMsg) (UsersModel, tea.Cmd) {
 				return m, nil
 			}
 			m.statusMsg = ""
-			m.inviteEmail.SetValue("")
-			m.inviteRole.SetValue("")
-			m.inviteEmail.Blur()
-			m.inviteRole.Blur()
 			return m, m.sendInvite(email, role)
 		}
 
@@ -312,6 +336,7 @@ func (m UsersModel) handleKey(msg tea.KeyMsg) (UsersModel, tea.Cmd) {
 	case "i":
 		if m.isAdmin() {
 			m.mode = usersModeInvite
+			m.statusMsg, m.inviteURL = "", ""
 			m.inviteFocused = inviteFieldEmail
 			m.inviteEmail.Focus()
 			m.inviteRole.Blur()
@@ -321,20 +346,12 @@ func (m UsersModel) handleKey(msg tea.KeyMsg) (UsersModel, tea.Cmd) {
 
 	case "d":
 		if m.isAdmin() {
-			row := m.table.SelectedRow()
-			if len(row) > 0 {
-				// Find the user ID for this email.
-				email := row[0]
-				for _, u := range m.users {
-					if u.Email == email {
-						m.mode = usersModeConfirmDel
-						m.confirmUserID = u.ID
-						m.confirmModal = components.NewModal(52, 7, "Deactivate User",
-							fmt.Sprintf("Deactivate user %q?\nThis action cannot be undone.\n\n[y] confirm  [any] cancel",
-								truncStr(email, 30)))
-						break
-					}
-				}
+			if i := m.table.Cursor(); i >= 0 && i < len(m.users) {
+				m.mode = usersModeConfirmDel
+				m.confirmUserID = m.users[i].ID
+				m.confirmModal = components.NewModal(52, 8, "Deactivate User",
+					fmt.Sprintf("Deactivate user %q?\nThey are signed out everywhere and cannot sign in.\n\n[y] confirm  [any] cancel",
+						truncStr(m.users[i].Email, 30)))
 			}
 		}
 		return m, nil
@@ -342,7 +359,7 @@ func (m UsersModel) handleKey(msg tea.KeyMsg) (UsersModel, tea.Cmd) {
 	case "r":
 		m.loading = true
 		m.err = ""
-		m.statusMsg = ""
+		m.statusMsg, m.inviteURL = "", ""
 		return m, tea.Batch(m.fetchUsers(), m.spinner.Tick)
 	}
 
@@ -363,14 +380,19 @@ func (m UsersModel) buildRows() []table.Row {
 	return rows
 }
 
-func removeUser(users []api.User, id string) []api.User {
-	result := make([]api.User, 0, len(users))
-	for _, u := range users {
-		if u.ID != id {
-			result = append(result, u)
-		}
+// top returns what is above the table.
+func (m UsersModel) top() string {
+	return theme.Emphasis.Render("Users / IAM") + "  " +
+		theme.Muted.Render(fmt.Sprintf("%d users", len(m.users))) + "\n\n"
+}
+
+// bottom returns what is below the table.
+func (m UsersModel) bottom() string {
+	bottom := statusText(m.statusMsg, m.width)
+	if m.inviteURL != "" {
+		bottom += wrap(m.inviteURL, m.width) + "\n"
 	}
-	return result
+	return bottom + theme.Muted.Render("[i] invite  [d] deactivate  [r] refresh  [?] help")
 }
 
 // View renders the users screen.
@@ -382,10 +404,7 @@ func (m UsersModel) View() string {
 
 	var sb strings.Builder
 
-	header := theme.Emphasis.Render("Users / IAM") + "  " +
-		theme.Muted.Render(fmt.Sprintf("%d users", len(m.users)))
-	sb.WriteString(header)
-	sb.WriteString("\n\n")
+	sb.WriteString(m.top())
 
 	if m.loading {
 		sb.WriteString(m.spinner.View() + " loading…")
@@ -393,7 +412,7 @@ func (m UsersModel) View() string {
 	}
 
 	if m.err != "" {
-		sb.WriteString(theme.ErrorText.Render("Error: " + m.err))
+		sb.WriteString(errorText(m.err, m.width))
 		sb.WriteString("\n")
 		sb.WriteString(theme.Muted.Render("[r] retry"))
 		return theme.Panel.Render(sb.String())
@@ -403,7 +422,8 @@ func (m UsersModel) View() string {
 		inviteContent := theme.Emphasis.Render("Invite User") + "\n\n" +
 			"Email: " + m.inviteEmail.View() + "\n" +
 			"Role:  " + m.inviteRole.View() + "\n\n" +
-			theme.Muted.Render("[tab] switch field  [enter] send invite  [esc] cancel")
+			wrap(m.statusMsg, 56) + "\n" +
+			theme.Muted.Render("[tab] switch field  [enter] create invite  [esc] cancel")
 		modal := components.NewModal(60, 12, "Invite User", inviteContent)
 		return modal.Render(m.table.View())
 	}
@@ -414,15 +434,7 @@ func (m UsersModel) View() string {
 		return m.confirmModal.Render(tableView)
 	}
 
-	sb.WriteString(tableView)
-	sb.WriteString("\n")
-
-	if m.statusMsg != "" {
-		sb.WriteString(theme.Subtle.Render(m.statusMsg) + "\n")
-	}
-
-	sb.WriteString(theme.Muted.Render("[i] invite  [d] deactivate  [r] refresh  [?] help"))
-	return sb.String()
+	return m.top() + tableView + "\n" + m.bottom()
 }
 
 // Title returns the screen name.

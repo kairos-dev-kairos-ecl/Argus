@@ -1,13 +1,13 @@
 # OpenTelemetry Integration
 
-Convert OpenTelemetry spans to Argus signals via OTLP receiver.
+Convert OpenTelemetry spans to Argus signals.
 
 ## Overview
 
 The OTEL integration allows you to:
 
 1. Export traces from your application using the OpenTelemetry SDK
-2. Send them to the Argus OTLP receiver (gRPC port 4317)
+2. Pass the export requests to the OTLP receiver of this SDK, or send them to `argus ingest` itself
 3. Automatically convert OTLP spans to Argus signals
 4. Correlate signals across your LLM system
 
@@ -24,69 +24,38 @@ Converts OTLP spans to ArgusSignal protobuf messages.
 - CONSUMER (5) → L4_TRANSFORMER
 
 ### OTLPReceiver
-gRPC server that receives OTLP trace exports and converts them to Argus signals.
+Converts OTLP trace exports to Argus signals and sends them. It does not listen on a port.
 
 **Features:**
 - Batch processing (configurable batch size)
 - Automatic periodic flushing
-- Fail-open behavior when Argus unreachable
+- Signals are kept and sent again when Argus is unreachable, see [the client](../python/README.md#fail-open-behavior)
 - Support for span attributes mapping
 
 ### OTLPGRPCReceiver
-Simplified gRPC service implementation for OTLP TraceService.
+The body of a TraceService, for a gRPC server of your own.
 
 ## Setup
-
-### Installation
-
-```bash
-pip install opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-grpc
-```
-
-### Starting the Receiver
 
 ```python
 from sdk import ArgusClient
 from sdk.otel import OTLPReceiver
 
-# Initialize Argus client
-argus_client = ArgusClient()
-await argus_client.initialize()
+async with ArgusClient("https://argus.example.com", api_key=api_key) as client:
+    receiver = OTLPReceiver(client)
+    await receiver.start_periodic_flush()
 
-# Start OTLP receiver
-receiver = OTLPReceiver(argus_client, app_id="my-app")
-await receiver.start_periodic_flush()
+    # For each ExportTraceServiceRequest that your server gets, as a dict of its JSON form
+    await receiver.process_trace_service_request(request)
 
-# Server will listen on 0.0.0.0:4317 for OTLP gRPC requests
+    await receiver.shutdown()
 ```
+
+### Which app the signals belong to
+
+An API key is for one app, and Argus refuses signals that name another. So `service.name` is not used as the app: the app is `app_id` of the receiver, else that of the client, else that of the key. The name of the service is kept as the custom attribute `service.name` (layer L10) and, if the span has no `service.instance.id`, as the instance ID.
 
 ## Usage
-
-### Example: FastAPI with OTEL
-
-```python
-from fastapi import FastAPI
-from opentelemetry import trace, metrics
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
-
-app = FastAPI()
-
-# Configure OTEL tracer
-exporter = OTLPSpanExporter(endpoint="localhost:4317")
-trace.set_tracer_provider(TracerProvider())
-trace.get_tracer_provider().add_span_processor(BatchSpanProcessor(exporter))
-
-tracer = trace.get_tracer(__name__)
-
-@app.post("/api/endpoint")
-async def my_endpoint():
-    with tracer.start_as_current_span("process_request"):
-        # Your logic here
-        pass
-    return {"status": "ok"}
-```
 
 ### Span Attributes for Layer Mapping
 
@@ -140,7 +109,7 @@ with tracer.start_as_current_span("search") as span:
 - `agent.total_steps` (int): Total steps planned
 
 **Service Attributes:**
-- `service.name` (string): Application name
+- `service.name` (string): Name of the service, not the Argus app
 - `service.version` (string): Application version
 - `service.instance.id` (string): Instance ID
 - `deployment.environment` (string): Environment (dev/staging/prod)
@@ -195,8 +164,8 @@ context_l7 {
 
 ### Spans not appearing in Argus
 
-1. Check that OTLP exporter is pointing to `localhost:4317`
-2. Verify receiver is started and running
+1. Look at the log of the `sdk` logger: refused signals are reported there with the reason
+2. Check that the API key is right, and that `app_id` is the app of the key or not set
 3. Check that `argus.layer` or `argus.category` are set (or span kind will be used)
 4. Ensure Argus signal endpoint is reachable
 
@@ -208,7 +177,7 @@ context_l7 {
 
 ## Integration with OpenTelemetry Collector
 
-For production deployments, integrate with the official OpenTelemetry Collector:
+For production deployments, let the official OpenTelemetry Collector send to `argus ingest`, which takes OTLP over HTTP at `/v1/traces` with the same API keys (`argus api` does not):
 
 ```yaml
 receivers:
@@ -223,17 +192,17 @@ processors:
     timeout: 10s
 
 exporters:
-  otlp:
-    endpoint: localhost:9200  # Argus OTLP receiver
+  otlphttp:
+    endpoint: https://argus-ingest.example.com
     headers:
-      authorization: Bearer <token>
+      X-Argus-API-Key: ${env:ARGUS_API_KEY}
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [otlp]
+      exporters: [otlphttp]
 ```
 
 ## References

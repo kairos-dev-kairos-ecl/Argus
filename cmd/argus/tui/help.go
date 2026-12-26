@@ -10,7 +10,7 @@ import (
 )
 
 // renderHelpOverlay builds and renders the full help modal overlaid on background.
-// Layout: Global section (all 13 global bindings) + one section for the current screen.
+// Layout: Global section (all 14 global bindings) + one section for the current screen.
 // Reads global bindings from m.keys.Sections() and screen-local bindings from
 // activeScreenKeyHelp() — single source of truth, zero duplication.
 func renderHelpOverlay(m *AppModel, background string) string {

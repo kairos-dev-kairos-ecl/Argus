@@ -1,28 +1,33 @@
 """
-OTLPReceiver - gRPC receiver for OTLP spans converted to Argus signals
+OTLPReceiver - Converts OTLP spans to Argus signals and sends them
 """
 
 import asyncio
+import logging
 from typing import Any, Dict, List, Callable, Optional
 
 from .converter import OTLPToArgusConverter
 from sdk import ArgusClient
+
+logger = logging.getLogger(__name__)
 
 
 class OTLPReceiver:
     """
     OTLP Receiver that converts OpenTelemetry spans to Argus signals.
 
+    It does not listen on a port. Give it the requests that your server gets.
+
     Usage:
         receiver = OTLPReceiver(argus_client)
-        await receiver.start_server(port=4317)
-        # Spans received on gRPC endpoint will be converted and sent to Argus
+        await receiver.process_trace_service_request(request)
+        await receiver.shutdown()
     """
 
     def __init__(
         self,
         argus_client: ArgusClient,
-        app_id: str = "otel-app",
+        app_id: Optional[str] = None,
         sdk_version: str = "0.1.0",
         batch_size: int = 100,
         flush_interval_seconds: float = 1.0,
@@ -43,7 +48,6 @@ class OTLPReceiver:
             request: OTLP trace export request (from protobuf JSON)
         """
         # Extract spans from resource spans
-        spans = []
         for resource_span in request.get("resourceSpans", []):
             resource = resource_span.get("resource", {})
 
@@ -55,18 +59,20 @@ class OTLPReceiver:
                 if "stringValue" in value:
                     resource_attrs[key] = value["stringValue"]
 
-            # Get app_id from resource
-            app_id = resource_attrs.get("service.name", self.app_id)
-
             # Process scope spans
             for scope_span in resource_span.get("scopeSpans", []):
                 for span in scope_span.get("spans", []):
                     # Convert span to Argus signal
-                    signal = OTLPToArgusConverter.convert_span(
-                        span,
-                        app_id=app_id,
-                        sdk_version=self.sdk_version,
-                    )
+                    try:
+                        signal = OTLPToArgusConverter.convert_span(
+                            span,
+                            app_id=self.app_id,
+                            sdk_version=self.sdk_version,
+                            resource_attributes=resource_attrs,
+                        )
+                    except Exception as e:
+                        logger.warning("Failed to convert span: %s", type(e).__name__)
+                        continue
 
                     # Queue signal for emission
                     await self._queue_signal(signal)
@@ -86,19 +92,10 @@ class OTLPReceiver:
         signals_to_emit = self.signal_queue.copy()
         self.signal_queue.clear()
 
-        for signal in signals_to_emit:
-            try:
-                # Emit as protobuf
-                payload = signal.SerializeToString()
-                await self.argus_client.emit_signal(
-                    layer=signal.layer,
-                    category=signal.category,
-                    severity=signal.severity,
-                    duration_ms=signal.duration_ms,
-                    trace_id=signal.trace_id,
-                )
-            except Exception as e:
-                print(f"Failed to emit signal: {e}")
+        try:
+            await self.argus_client.send_signals(signals_to_emit)
+        except Exception as e:
+            logger.error("Failed to emit signals: %s", type(e).__name__)
 
     async def start_periodic_flush(self) -> None:
         """Start periodic flushing of queued signals"""
@@ -112,7 +109,7 @@ class OTLPReceiver:
                     await self._flush_signals()
                     break
                 except Exception as e:
-                    print(f"Error in flush loop: {e}")
+                    logger.error("Error in flush loop: %s", type(e).__name__)
 
         self.flush_task = asyncio.create_task(flush_loop())
 
@@ -156,6 +153,8 @@ class OTLPGRPCReceiver:
         """
         try:
             await self.receiver.process_trace_service_request(request)
+            # The client gathers signals itself. Here they would wait for the next request
+            await self.receiver._flush_signals()
             return {
                 "partial_success": {
                     "rejectedSpans": 0,
@@ -163,10 +162,14 @@ class OTLPGRPCReceiver:
                 }
             }
         except Exception as e:
-            print(f"Error exporting traces: {e}")
+            logger.error("Error exporting traces: %s", type(e).__name__)
             return {
                 "partial_success": {
                     "rejectedSpans": 1,
-                    "errorMessage": str(e),
+                    "errorMessage": "the request could not be read",
                 }
             }
+
+    async def shutdown(self) -> None:
+        """Pass what is left to the client. Closing the client sends it"""
+        await self.receiver.shutdown()

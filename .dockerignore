@@ -1,0 +1,32 @@
+# Nothing goes into the build but what is listed here, so that no .env, key or .git
+# ever does.
+*
+
+!go.mod
+!go.sum
+!cmd
+!gen/go
+!internal
+
+!web/embed.go
+!web/index.html
+!web/package.json
+!web/package-lock.json
+!web/postcss.config.js
+!web/tailwind.config.js
+!web/tsconfig*.json
+!web/vite.config.ts
+!web/public
+!web/src
+
+# Not even in there
+**/.env*
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/secrets.y*ml
+**/*.sw?
+**/*.bak
+**/*.log
+**/*.exe

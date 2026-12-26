@@ -2,13 +2,15 @@
 OTLPToArgusConverter - Convert OpenTelemetry spans to Argus signals
 """
 
-import json
+import hashlib
+import logging
 from typing import Any, Dict, Optional
-from datetime import datetime, timezone
 
 # Protobuf imports
 from sdk.gen.argus.v1 import signal_pb2
-from google.protobuf.timestamp_pb2 import Timestamp
+from sdk.signal_builder import unique_time_ns
+
+logger = logging.getLogger(__name__)
 
 # OTEL span kind mappings to Argus layers
 SPAN_KIND_TO_LAYER = {
@@ -25,24 +27,41 @@ STATUS_UNSET = 0
 STATUS_OK = 1
 STATUS_ERROR = 2
 
+
+def _time_of(start: int, trace_id: str, span_id: str) -> int:
+    """
+    The time of a span in nanoseconds. Argus stores one signal for each app, layer and
+    time, and many clocks give spans the same start. So each span gets less than a
+    millisecond more, which its ID decides: a span that is sent again keeps its time
+    and is stored once.
+    """
+    if not start:
+        return unique_time_ns()
+    digest = hashlib.sha256(f"{trace_id}/{span_id}".encode()).digest()
+    return start + int.from_bytes(digest[:8], "big") % 1_000_000
+
+
 class OTLPToArgusConverter:
     """Convert OTLP spans to Argus signals"""
 
     @staticmethod
     def convert_span(
         span: Dict[str, Any],
-        app_id: str = "otel-app",
+        app_id: Optional[str] = None,
         sdk_version: str = "0.1.0",
         default_environment: str = "dev",
+        resource_attributes: Optional[Dict[str, Any]] = None,
     ) -> signal_pb2.ArgusSignal:
         """
         Convert an OTLP span to an ArgusSignal.
 
         Args:
             span: OTLP span as dict (from protobuf JSON)
-            app_id: Application ID
+            app_id: The app that the API key is for. Without it the client or the
+                server fills it in. The service.name of a span is not an app ID
             sdk_version: SDK version
             default_environment: Default environment
+            resource_attributes: Attributes for spans that do not have them
 
         Returns:
             ArgusSignal protobuf message
@@ -63,7 +82,7 @@ class OTLPToArgusConverter:
         duration_ms = (end_time_unix_nano - start_time_unix_nano) / 1_000_000 if end_time_unix_nano > start_time_unix_nano else 0
 
         # Extract attributes
-        attributes = {}
+        attributes = dict(resource_attributes or {})
         for attr in span.get("attributes", []):
             key = attr.get("key", "")
             value = attr.get("value", {})
@@ -109,30 +128,28 @@ class OTLPToArgusConverter:
             duration_ms=duration_ms,
         )
 
-        # Set timestamp. Without a start, Argus uses the time at which it gets the signal
-        if start_time_unix_nano:
-            signal.timestamp.seconds = start_time_unix_nano // 1_000_000_000
-            signal.timestamp.nanos = start_time_unix_nano % 1_000_000_000
+        signal.timestamp.FromNanoseconds(_time_of(start_time_unix_nano, trace_id, span_id))
 
         # Set source
+        service = str(attributes.get("service.name", ""))
         source = signal_pb2.Source(
-            app_id=attributes.get("service.name", app_id),
+            app_id=app_id or "",
             app_version=attributes.get("service.version", "unknown"),
             sdk_version=sdk_version,
             environment=environment,
-            instance_id=attributes.get("service.instance.id", "unknown"),
+            instance_id=attributes.get("service.instance.id") or service or "unknown",
         )
         signal.source.CopyFrom(source)
 
         # Set context based on layer
         OTLPToArgusConverter._set_context_from_attributes(signal, layer, attributes)
 
-        # Handle status code message
-        if "message" in status:
-            # Add error message to context
-            if layer == 10:
-                ctx = signal_pb2.ContextL10(placeholder=status["message"])
-                signal.context_l10.CopyFrom(ctx)
+        # L10 has fields for the name of the service and for an error message
+        if layer == 10:
+            if service:
+                signal.context_l10.custom_attributes["service.name"] = service
+            if status.get("message"):
+                signal.context_l10.error_message = status["message"]
 
         return signal
 
@@ -187,7 +204,7 @@ class OTLPToArgusConverter:
     @staticmethod
     def batch_convert_spans(
         spans: list,
-        app_id: str = "otel-app",
+        app_id: Optional[str] = None,
         sdk_version: str = "0.1.0",
         default_environment: str = "dev",
     ) -> list:
@@ -196,7 +213,8 @@ class OTLPToArgusConverter:
 
         Args:
             spans: List of OTLP spans
-            app_id: Application ID
+            app_id: The app that the API key is for. Without it the client or the
+                server fills it in. The service.name of a span is not an app ID
             sdk_version: SDK version
             default_environment: Default environment
 
@@ -211,6 +229,6 @@ class OTLPToArgusConverter:
                 )
                 signals.append(signal)
             except Exception as e:
-                print(f"Failed to convert span: {e}")
+                logger.warning("Failed to convert span: %s", type(e).__name__)
 
         return signals

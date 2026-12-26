@@ -20,7 +20,8 @@
 
 import React, { useEffect, useState, useCallback, useMemo } from 'react'
 import ECharts from 'echarts-for-react'
-import { useAuthStore } from '../stores/auth'
+import { request } from '../services/http'
+import { escapeHtml } from '../lib/utils'
 
 // ─── Design tokens (DESIGN.md) ───────────────────────────────────────────────
 const C = {
@@ -83,16 +84,6 @@ interface Overview {
   busiest_layer: { layer: number; cnt: number } | null             // last 1 h
 }
 
-// ─── Fetch helper ─────────────────────────────────────────────────────────────
-async function fetchOverview(token: string): Promise<Overview> {
-  const r = await fetch('/api/v1/overview', {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-    credentials: 'include',
-  })
-  if (!r.ok) throw new Error(`Overview ${r.status}`)
-  return r.json()
-}
-
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 interface TopologyData {
   sankeyOption: object
@@ -106,8 +97,6 @@ interface TopologyData {
 }
 
 function useTopologyData(): TopologyData {
-  const token = useAuthStore(s => s.token) ?? ''
-
   const [sankeyOption, setSankeyOption] = useState<object>({})
   const [eps,       setEps]      = useState<TsPoint[]>([])
   const [latency,   setLatency]  = useState<TsPoint[]>([])
@@ -119,7 +108,7 @@ function useTopologyData(): TopologyData {
   const load = useCallback(async () => {
     setLoading(true); setError(null)
     try {
-      const overview = await fetchOverview(token)
+      const overview = await request<Overview>('/api/v1/overview')
 
       // ── Build Sankey ────────────────────────────────────────────────────────
       //
@@ -142,6 +131,7 @@ function useTopologyData(): TopologyData {
         const app   = String(r.app_id)
         const layer = Number(r.layer)
         const cnt   = Number(r.cnt)
+        if (!LAYER_LABELS[layer - 1] || !(cnt > 0)) continue // there is no place for it
         allApps.add(app)
         layerTotal.set(layer, (layerTotal.get(layer) ?? 0) + cnt)
         if (!appLayer.has(app)) appLayer.set(app, new Map())
@@ -232,11 +222,11 @@ function useTopologyData(): TopologyData {
           textStyle: { color: C.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
           formatter: (p: any) => {
             if (p.data?.source) {
-              return `<b>${p.data.source}</b> → <b>${p.data.target}</b><br/>`
-                + `<span style="color:${C.cyan}">${Number(p.data.value).toLocaleString()}</span> signals`
+              return `<b>${escapeHtml(p.data.source)}</b> → <b>${escapeHtml(p.data.target)}</b><br/>`
+                + `<span style="color:${C.cyan}">${escapeHtml(Number(p.data.value).toLocaleString())}</span> signals`
             }
-            return `<b>${p.name}</b><br/>`
-              + `<span style="color:${C.cyan}">${Number(p.value ?? 0).toLocaleString()}</span> signals`
+            return `<b>${escapeHtml(p.name)}</b><br/>`
+              + `<span style="color:${C.cyan}">${escapeHtml(Number(p.value ?? 0).toLocaleString())}</span> signals`
           },
         },
         series: [{
@@ -301,7 +291,7 @@ function useTopologyData(): TopologyData {
     } finally {
       setLoading(false)
     }
-  }, [token])
+  }, [])
 
   useEffect(() => {
     load()
@@ -329,7 +319,7 @@ function areaOption(data: TsPoint[], line: string, unit = '') {
       borderColor: line,
       borderWidth: 1,
       textStyle: { color: C.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
-      formatter: (p: any[]) => `<b>${p[0].name}</b><br/><span style="color:${line}">${p[0].value}${unit}</span>`,
+      formatter: (p: any[]) => `<b>${escapeHtml(p[0].name)}</b><br/><span style="color:${line}">${escapeHtml(p[0].value)}${unit}</span>`,
     },
     xAxis: {
       type: 'category',
@@ -432,7 +422,7 @@ export const SignalTopologyView: React.FC = () => {
       </div>
 
       {error && (
-        <div style={{ background: 'rgba(255,42,0,0.08)', border: `1px solid ${C.red}`, padding: '10px 14px', fontSize: 11, color: C.red }}>
+        <div role="alert" style={{ background: 'rgba(255,42,0,0.08)', border: `1px solid ${C.red}`, padding: '10px 14px', fontSize: 11, color: C.red }}>
           {error}
         </div>
       )}
@@ -474,7 +464,9 @@ export const SignalTopologyView: React.FC = () => {
             </div>
           )}
           {!loading && hasSankey && (
+            <div data-testid="pipeline-chart" style={{ height: '100%' }}>
             <ECharts option={sankeyOption} style={{ height: '100%', width: '100%' }} notMerge lazyUpdate />
+            </div>
           )}
         </div>
       </div>

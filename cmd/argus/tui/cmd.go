@@ -8,10 +8,14 @@ package tui
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/argusxdr/argus/cmd/argus/tui/theme"
+	"github.com/argusxdr/argus/cmd/argus/tui/transport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -38,6 +42,7 @@ func init() {
 		"force ASCII-only rendering for SSH or dumb terminals")
 	Cmd.Flags().BoolVar(&flagVersion, "version", false,
 		"print version and exit")
+	_ = viper.BindEnv("api.url", "ARGUS_API_URL") // never fails with a key
 }
 
 // autoDetectNoUnicode returns true when the terminal environment suggests that
@@ -74,7 +79,37 @@ func runTUI(cmd *cobra.Command, _ []string) error {
 		baseURL = "http://localhost:8080"
 	}
 
-	app := New(Config{BaseURL: baseURL})
-	_, err := tea.NewProgram(app, tea.WithAltScreen()).Run()
+	baseURL, err := transport.ParseBaseURL(baseURL)
+	if err != nil {
+		return fmt.Errorf("api.url (ARGUS_API_URL) %w", err)
+	}
+
+	return run(New(Config{BaseURL: baseURL}), cmd.ErrOrStderr(), tea.WithAltScreen())
+}
+
+// run shows the application until the user quits, and then ends the session.
+func run(app *AppModel, stderr io.Writer, options ...tea.ProgramOption) error {
+	program := tea.NewProgram(app, options...)
+	// If the terminal is closed, or the program is told to end, this is as if the user
+	// quits. While an editor has the terminal it comes after that, so that its file is
+	// removed. Without this, SIGHUP would end the program on the spot
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	ended := make(chan struct{})
+	defer close(ended)
+	go func() {
+		select {
+		case <-signals:
+			program.Quit()
+		case <-ended:
+		}
+	}()
+
+	_, err := program.Run()
+	if signOut := app.EndSession(); signOut != nil {
+		_, _ = fmt.Fprintf(stderr, "Could not sign out: %v\nThe session may still be open on the server. "+
+			"You can end it in the dashboard, in the settings of your account.\n", signOut)
+	}
 	return err
 }

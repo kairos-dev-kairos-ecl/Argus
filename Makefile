@@ -8,7 +8,7 @@ help:
 	@echo "  make build-api          - Build API server binary"
 	@echo ""
 	@echo "Docker targets:"
-	@echo "  make docker-up          - Start infrastructure with Docker Compose"
+	@echo "  make docker-up          - Start the databases with Docker Compose"
 	@echo "  make docker-down        - Stop infrastructure"
 	@echo "  make docker-logs        - Stream Docker logs"
 	@echo ""
@@ -76,31 +76,35 @@ build-api:
 run-api: build-api
 	@echo "Running API server on :8080..."
 	@echo "Connecting to: ClickHouse (localhost:9000), PostgreSQL (localhost:5432), Redis (localhost:6379)"
-	ARGUS_SERVER_HTTP_ADDR=0.0.0.0:8080 \
-	ARGUS_DATABASE_CLICKHOUSE_DSN=localhost:9000 \
-	ARGUS_DATABASE_POSTGRES_DSN="postgresql://argus:argus@localhost:5432/argus?sslmode=disable" \
-	ARGUS_REDIS_ADDR=localhost:6379 \
+	@test -f .env || { echo "No .env. Run: make docker-up"; exit 1; }
+	@. ./.env && \
+	ARGUS_SERVER_HTTP_ADDR=127.0.0.1:8080 \
+	ARGUS_DATABASE_CLICKHOUSE_DSN="clickhouse://argus:$$CLICKHOUSE_PASSWORD@localhost:$${CLICKHOUSE_PORT:-9000}/default" \
+	ARGUS_DATABASE_CLICKHOUSE_QUERY_DSN="clickhouse://argus_query:$$ARGUS_QUERY_PASSWORD@localhost:$${CLICKHOUSE_PORT:-9000}/default" \
+	ARGUS_DATABASE_POSTGRES_DSN="postgres://argus:$$POSTGRES_PASSWORD@localhost:$${POSTGRES_PORT:-5432}/argus?sslmode=disable" \
+	ARGUS_REDIS_ADDR="localhost:$${REDIS_PORT:-6379}" \
+	ARGUS_REDIS_PASSWORD="$$REDIS_PASSWORD" \
 	./bin/argus-api api
 
-# Docker compose operations
+# Docker compose operations: the databases, for a server outside of Docker
+DEV_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.dev.yml
+
 docker-up:
 	@echo "Starting Docker infrastructure..."
-	docker-compose -f deployments/docker-compose.yml up -d
-	@sleep 3
+	@test -f .env || sh install.sh --local --env-only
+	$(DEV_COMPOSE) up -d --wait clickhouse postgres redis
 	@echo "✓ Services started:"
-	@echo "  API:        http://localhost:8080"
-	@echo "  Dashboard:  http://localhost:3000"
 	@echo "  ClickHouse: localhost:9000"
 	@echo "  PostgreSQL: localhost:5432"
 	@echo "  Redis:      localhost:6379"
 
 docker-down:
 	@echo "Stopping Docker infrastructure..."
-	docker-compose -f deployments/docker-compose.yml down
+	$(DEV_COMPOSE) down
 	@echo "✓ Stopped"
 
 docker-logs:
-	docker-compose -f deployments/docker-compose.yml logs -f
+	$(DEV_COMPOSE) logs -f
 
 # Code quality
 lint:

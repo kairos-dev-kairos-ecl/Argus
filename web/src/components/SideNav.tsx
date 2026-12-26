@@ -1,27 +1,35 @@
 import { NavLink } from 'react-router-dom'
 import { useAuthStore } from '../stores/auth'
+import { Button, ErrorMessage } from './form'
 
 interface NavItem {
   label: string
   path: string
-  adminOnly: boolean
+  /** Who sees it: everybody, unless there is a role or a permission */
+  adminOnly?: boolean
+  permission?: string
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { label: 'TELEMETRY', path: '/dashboard', adminOnly: false },
-  { label: 'TRACES',    path: '/trace',     adminOnly: false },
-  { label: 'HUNTING',   path: '/query',     adminOnly: false },
-  { label: 'AUDIT',     path: '/audit',     adminOnly: true  },
-  { label: 'INCIDENTS', path: '/incidents', adminOnly: false },
-  { label: 'KAIROS',    path: '/kairos',    adminOnly: false },
-  { label: 'IAM',       path: '/users',     adminOnly: true  },
-  { label: 'SETTINGS',  path: '/settings',  adminOnly: false },
+  { label: 'Telemetry', path: '/dashboard' },
+  { label: 'Topology',  path: '/topology' },
+  { label: 'Traces',    path: '/trace' },
+  { label: 'Hunting',   path: '/query', permission: 'query:execute' },
+  { label: 'Audit',     path: '/audit', adminOnly: true },
+  { label: 'Incidents', path: '/incidents' },
+  { label: 'Kairos',    path: '/kairos' },
+  { label: 'Apps',      path: '/apps', permission: 'apps:manage' },
+  { label: 'IAM',       path: '/users', adminOnly: true },
+  { label: 'Settings',  path: '/settings' },
+  { label: 'Profile',   path: '/profile' },
 ]
 
 export function SideNav() {
-  const { user, isAdmin, logout } = useAuthStore()
+  const { user, isAdmin, hasPermission, logout, logoutError, loading } = useAuthStore()
 
-  const visibleItems = NAV_ITEMS.filter(item => !item.adminOnly || isAdmin())
+  const visibleItems = NAV_ITEMS.filter(
+    (item) => (!item.adminOnly || isAdmin()) && (!item.permission || hasPermission(item.permission)),
+  )
 
   return (
     <div
@@ -58,8 +66,10 @@ export function SideNav() {
             key={item.path}
             to={item.path}
             style={({ isActive }) => ({
-              display: 'block',
-              padding: '10px 16px',
+              display: 'flex',
+              alignItems: 'center',
+              minHeight: '44px',
+              padding: '0 16px',
               fontSize: '12px',
               textTransform: 'uppercase' as const,
               letterSpacing: '0.08em',
@@ -83,31 +93,24 @@ export function SideNav() {
             borderTop: 'var(--border-stark)',
             padding: '12px 16px',
             fontSize: '11px',
-            color: 'var(--color-muted)',
+            color: '#A0A0A0',
           }}
         >
+          <div style={{ marginBottom: '2px', color: 'var(--color-text)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {user.display_name}
+          </div>
           <div style={{ marginBottom: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {user.email}
           </div>
           <div style={{ marginBottom: '8px' }}>
             {user.role.toUpperCase()}
           </div>
-          <button
-            onClick={() => logout()}
-            style={{
-              background: 'transparent',
-              border: 'var(--border-stark)',
-              color: 'var(--color-text)',
-              fontFamily: 'var(--font-mono)',
-              fontSize: '10px',
-              letterSpacing: '0.08em',
-              padding: '4px 8px',
-              cursor: 'pointer',
-              textTransform: 'uppercase' as const,
-            }}
-          >
-            SIGN OUT
-          </button>
+          {logoutError && (
+            <ErrorMessage>Signing out failed: {logoutError}. You are still signed in.</ErrorMessage>
+          )}
+          <Button kind="plain" onClick={logout} disabled={loading}>
+            {logoutError ? 'Try again' : 'Sign out'}
+          </Button>
         </div>
       )}
     </div>

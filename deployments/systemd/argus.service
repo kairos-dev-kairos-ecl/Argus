@@ -7,7 +7,11 @@ After=network.target
 Type=simple
 User=argus
 WorkingDirectory=/var/lib/argus
-ExecStart=/usr/local/bin/argus server start -d
+# Settings, such as ARGUS_DATABASE_POSTGRES_DSN, which is required. They have passwords:
+# chown root:root and chmod 600
+EnvironmentFile=/etc/argus/argus.env
+Environment=ARGUS_SERVER_DATA_DIR=/var/lib/argus
+ExecStart=/usr/local/bin/argus api
 Restart=on-failure
 RestartSec=5s
 StandardOutput=journal
@@ -19,7 +23,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/argus /var/log/argus
+StateDirectory=argus
+StateDirectoryMode=0700
 
 # Resource limits
 LimitNOFILE=65536

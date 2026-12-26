@@ -21,9 +21,9 @@ import httpx
 class SignalValidator:
     """Validate signals persisted in Argus"""
 
-    def __init__(self, base_url: str = "http://localhost:8080", api_key: str = ""):
+    def __init__(self, base_url: str = "http://localhost:8080", token: str = ""):
         self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
+        self.token = token
         self.session: httpx.AsyncClient = None
 
     async def __aenter__(self):
@@ -81,8 +81,8 @@ class SignalValidator:
         """
 
         headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
 
         try:
             response = await self.session.post(
@@ -309,9 +309,10 @@ class SignalValidator:
 async def main():
     """Run validation against Argus backend"""
     argus_url = os.getenv("ARGUS_URL", "http://localhost:8080")
-    api_key = os.getenv("ARGUS_API_KEY", "")
+    # SQL needs the access token of a login as admin or analyst, an API key does not do
+    token = os.getenv("ARGUS_TOKEN", "")
 
-    async with SignalValidator(base_url=argus_url, api_key=api_key) as validator:
+    async with SignalValidator(base_url=argus_url, token=token) as validator:
         results = await validator.run_full_validation()
 
         # Save results to file

@@ -1,242 +1,129 @@
-/**
- * ApiKeys
- *
- * API key management:
- * - Create new key (shown ONCE with copy button)
- * - List existing keys (name, created, last used, revoke)
- * - Revoke key per row
- */
+import { useCallback, useEffect, useState } from 'react'
+import {
+  createApiKey, fetchApiKeys, fetchApps, revokeApiKey, type APIKey, type App, type Scope,
+} from '../../services/iam-service'
+import { Button, ErrorMessage, Field, LoadingRows, NewKey, Section, SelectField } from '../../components/form'
+import { formatTime } from '../../lib/utils'
+import { useAuthStore } from '../../stores/auth'
 
-import { useEffect, useState } from 'react';
-import { fetchApiKeys, createApiKey, revokeApiKey } from '../../services/iam-service';
-import type { APIKey } from '../../services/iam-service';
+const SCOPES: { value: Scope; label: string }[] = [
+  { value: 'signals:write', label: 'Send signals' },
+  { value: 'signals:read', label: 'Read signals' },
+]
 
-const sectionStyle: React.CSSProperties = {
-  padding: '24px',
-  fontFamily: 'var(--font-mono)',
-  color: 'var(--color-text)',
-};
-
-const titleStyle: React.CSSProperties = {
-  fontFamily: 'var(--font-display)',
-  fontSize: '20px',
-  color: 'var(--color-primary)',
-  textTransform: 'uppercase',
-  marginBottom: '16px',
-};
-
-const inputStyle: React.CSSProperties = {
-  border: 'var(--border-stark)',
-  background: 'var(--color-background)',
-  fontFamily: 'var(--font-mono)',
-  fontSize: '12px',
-  padding: '6px 10px',
-  color: 'var(--color-text)',
-  width: '240px',
-};
-
-const btnPrimaryStyle: React.CSSProperties = {
-  border: '1px solid var(--color-primary)',
-  color: 'var(--color-primary)',
-  background: 'transparent',
-  fontFamily: 'var(--font-mono)',
-  fontSize: '12px',
-  padding: '6px 10px',
-  cursor: 'pointer',
-  textTransform: 'uppercase',
-  letterSpacing: '0.05em',
-};
-
-const revokeBtn: React.CSSProperties = {
-  border: 'var(--border-stark)',
-  color: 'var(--color-muted)',
-  background: 'transparent',
-  fontFamily: 'var(--font-mono)',
-  fontSize: '10px',
-  padding: '2px 6px',
-  cursor: 'pointer',
-  textTransform: 'uppercase',
-  letterSpacing: '0.05em',
-};
-
-const headerRowStyle: React.CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  fontSize: '10px',
-  color: 'var(--color-muted)',
-  textTransform: 'uppercase',
-  letterSpacing: '0.06em',
-  borderBottom: 'var(--border-stark)',
-  height: '20px',
-};
-
-const dataRowStyle: React.CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  fontSize: '12px',
-  borderBottom: 'var(--border-stark)',
-  height: '20px',
-};
-
-function formatDate(s: string | null) {
-  if (!s) return '—';
-  try {
-    return new Date(s).toISOString().slice(0, 16).replace('T', ' ');
-  } catch {
-    return s;
-  }
-}
-
+/** The API keys of the signed-in user. Each is for one app. */
 export function ApiKeys() {
-  const [keys, setKeys] = useState<APIKey[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [newKeyName, setNewKeyName] = useState('');
-  const [createdKey, setCreatedKey] = useState<{ id: string; key: string; prefix: string; name: string } | null>(null);
-  const [keyCopied, setKeyCopied] = useState(false);
+  const canCreate = useAuthStore((s) => s.hasPermission('api_keys:create'))
+  const [keys, setKeys] = useState<APIKey[] | null>(null)
+  const [error, setError] = useState('')
+  const [newKey, setNewKey] = useState<{ id: string; key: string } | null>(null)
 
-  const load = async () => {
-    setLoading(true);
-    setError(null);
+  const load = useCallback(async (first?: () => Promise<unknown>) => {
     try {
-      const res = await fetchApiKeys();
-      setKeys(Array.isArray(res) ? res : []);
+      await first?.()
+      setKeys((await fetchApiKeys()).filter((k) => !k.revoked_at))
+      setError('')
+      return true
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load API keys');
-    } finally {
-      setLoading(false);
+      setError(e instanceof Error ? e.message : 'Failed to load API keys')
+      return false
     }
-  };
+  }, [])
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load() }, [load])
 
-  const handleCreate = async () => {
-    if (!newKeyName.trim()) return;
-    setError(null);
-    try {
-      const result = await createApiKey(newKeyName.trim());
-      setCreatedKey({ id: result.id, key: result.key, prefix: result.prefix, name: result.name });
-      setNewKeyName('');
-      await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to create API key');
-    }
-  };
-
-  const handleRevoke = async (id: string) => {
-    setError(null);
-    try {
-      await revokeApiKey(id);
-      if (createdKey?.id === id) setCreatedKey(null);
-      await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to revoke API key');
-    }
-  };
-
-  const handleCopyKey = () => {
-    if (createdKey?.key) {
-      navigator.clipboard.writeText(createdKey.key).then(() => {
-        setKeyCopied(true);
-        setTimeout(() => setKeyCopied(false), 2000);
-      });
-    }
-  };
+  const revoke = (id: string) => load(async () => {
+    await revokeApiKey(id)
+    if (newKey?.id === id) setNewKey(null)
+  })
 
   return (
-    <section style={sectionStyle}>
-      <h2 style={titleStyle}>API KEYS</h2>
+    <Section title="API keys">
+      {canCreate && (
+        <CreateKey onCreate={(body) => load(async () => setNewKey(await createApiKey(body)))} />
+      )}
+      {newKey && (
+        <NewKey apiKey={newKey.key}>
+          <Button kind="plain" onClick={() => setNewKey(null)}>Done</Button>
+        </NewKey>
+      )}
+      <ErrorMessage>{error}</ErrorMessage>
+      {!keys && !error && <LoadingRows />}
+      {keys?.length === 0 && <p>No active API keys.</p>}
+      {keys && keys.length > 0 && (
+        <table className="data-table">
+          <thead>
+            <tr><th>Name</th><th>App ID</th><th>Key</th><th>May</th><th>Created</th><th>Last used</th><th>Actions</th></tr>
+          </thead>
+          <tbody>
+            {keys.map((k) => (
+              <tr key={k.id}>
+                <td>{k.name}</td>
+                <td>{k.app_id}</td>
+                <td>{k.prefix}…</td>
+                <td>{k.scopes.map((s) => SCOPES.find((known) => known.value === s)?.label ?? s).join(', ')}</td>
+                <td>{formatTime(k.created_at)}</td>
+                <td>{formatTime(k.last_used_at)}</td>
+                <td><Button kind="danger" onClick={() => revoke(k.id)}>Revoke</Button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Section>
+  )
+}
 
-      {/* Create form */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
-        <input
-          type="text"
-          placeholder="key name..."
-          value={newKeyName}
-          onChange={(e) => setNewKeyName(e.target.value)}
-          style={inputStyle}
-          onKeyDown={(e) => e.key === 'Enter' && handleCreate()}
-        />
-        <button style={btnPrimaryStyle} onClick={handleCreate} disabled={!newKeyName.trim()}>
-          CREATE
-        </button>
+function CreateKey({ onCreate }: {
+  onCreate: (body: { name: string; app_id: string; scopes: Scope[] }) => Promise<boolean>
+}) {
+  const canListApps = useAuthStore((s) => s.hasPermission('apps:manage'))
+  const [apps, setApps] = useState<App[] | null>(null)
+  const [name, setName] = useState('')
+  const [appID, setAppID] = useState('')
+  const [scopes, setScopes] = useState<Scope[]>(['signals:write'])
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (!canListApps) return
+    // Without the list, the ID can still be typed
+    fetchApps().then((list) => {
+      setApps(list)
+      setAppID((id) => id || (list[0]?.app_id ?? ''))
+    }).catch(() => {})
+  }, [canListApps])
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    if (await onCreate({ name: name.trim(), app_id: appID.trim(), scopes })) setName('')
+    setBusy(false)
+  }
+
+  return (
+    <form onSubmit={submit} className="form-panel">
+      <div className="form-row">
+        <Field label="Key name" value={name} onChange={(e) => setName(e.target.value)} required />
+        {apps?.length ? (
+          <SelectField label="App" value={appID} onChange={setAppID} options={apps.map((a) => ({
+            value: a.app_id, label: a.name === a.app_id ? a.name : `${a.name} (${a.app_id})`,
+          }))} />
+        ) : (
+          <Field label="App ID" value={appID} onChange={(e) => setAppID(e.target.value)} required
+            placeholder="my-app" autoCapitalize="none" spellCheck={false} />
+        )}
       </div>
-
-      {/* One-time key reveal */}
-      {createdKey && (
-        <div
-          style={{
-            background: 'var(--color-surface)',
-            border: '1px solid var(--color-primary)',
-            padding: '12px',
-            fontFamily: 'var(--font-mono)',
-            marginBottom: '16px',
-          }}
-        >
-          <div
-            style={{
-              fontSize: '11px',
-              color: 'var(--color-warning)',
-              textTransform: 'uppercase',
-              letterSpacing: '0.06em',
-              marginBottom: '8px',
-            }}
-          >
-            THIS KEY WILL NOT BE SHOWN AGAIN
-          </div>
-          <div style={{ fontSize: '12px', color: 'var(--color-text)', wordBreak: 'break-all', marginBottom: '8px' }}>
-            {createdKey.key}
-          </div>
-          <button style={btnPrimaryStyle} onClick={handleCopyKey}>
-            {keyCopied ? 'COPIED' : 'COPY'}
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <div style={{ color: 'var(--color-alert)', fontSize: '12px', marginBottom: '8px' }}>
-          {error}
-        </div>
-      )}
-
-      {/* Keys list */}
-      {loading && keys.length === 0 ? (
-        <div style={{ color: 'var(--color-muted)', fontSize: '12px' }}>Loading API keys...</div>
-      ) : (
-        <div style={{ borderTop: 'var(--border-stark)' }}>
-          <div style={headerRowStyle}>
-            <span style={{ flex: 2 }}>NAME</span>
-            <span style={{ width: '120px', flexShrink: 0 }}>PREFIX</span>
-            <span style={{ width: '160px', flexShrink: 0 }}>CREATED</span>
-            <span style={{ width: '160px', flexShrink: 0 }}>LAST USED</span>
-            <span style={{ width: '80px', flexShrink: 0 }}>REVOKE</span>
-          </div>
-
-          {keys.filter((k) => !k.revoked_at).map((key) => (
-            <div key={key.id} style={dataRowStyle}>
-              <span style={{ flex: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {key.name}
-              </span>
-              <span style={{ width: '120px', flexShrink: 0, fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--color-muted)' }}>
-                {key.prefix}…
-              </span>
-              <span style={{ width: '160px', flexShrink: 0 }}>{formatDate(key.created_at)}</span>
-              <span style={{ width: '160px', flexShrink: 0 }}>{formatDate(key.last_used_at)}</span>
-              <span style={{ width: '80px', flexShrink: 0 }}>
-                <button style={revokeBtn} onClick={() => handleRevoke(key.id)}>
-                  REVOKE
-                </button>
-              </span>
-            </div>
-          ))}
-
-          {keys.filter((k) => !k.revoked_at).length === 0 && (
-            <div style={{ color: 'var(--color-muted)', fontSize: '12px', padding: '8px 0' }}>
-              No active API keys.
-            </div>
-          )}
-        </div>
-      )}
-    </section>
-  );
+      {!canListApps && <p className="form-help">An administrator can tell you the IDs of the apps.</p>}
+      <div className="form-row">
+        {SCOPES.map(({ value, label }) => (
+          <label key={value} className="form-check">
+            <input type="checkbox" checked={scopes.includes(value)} onChange={(e) =>
+              setScopes(SCOPES.map((s) => s.value).filter((s) => (s === value ? e.target.checked : scopes.includes(s))))} />
+            {label}
+          </label>
+        ))}
+        <Button type="submit" disabled={busy || !name.trim() || !appID.trim() || !scopes.length}>Create</Button>
+      </div>
+    </form>
+  )
 }

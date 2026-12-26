@@ -51,7 +51,7 @@ export function PayloadViewer({ span }: PayloadViewerProps) {
           letterSpacing: '0.08em',
         }}
       >
-        SPAN {span.span_id} · L{span.layer} · {span.duration_ms}MS
+        SPAN {span.span_id} · {span.layer_name} · {span.duration_ms}MS
       </div>
 
       {/* PROMPT section */}

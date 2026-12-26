@@ -1,95 +1,30 @@
-import axios, { type AxiosInstance, type AxiosError, type InternalAxiosRequestConfig } from 'axios'
+import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 import { useAuthStore } from '../stores/auth'
+import { apiError, replaceToken } from '../services/http'
 
 /**
- * Create and configure Axios client for API requests
- * Handles:
- * - Automatic Authorization header injection
- * - Transparent token refresh on 401
- * - Request/response interceptors
+ * Axios for the pages that use it, with URLs under /api/v1. It has the same access
+ * token, refresh and errors as services/http.ts, but no CSRF token, so it is not for
+ * /auth.
  */
-export function createApiClient(): AxiosInstance {
-  const client = axios.create({
-    baseURL: '/api/v1',
-    withCredentials: true, // Include cookies (HttpOnly refresh token)
-  })
+export const apiClient = axios.create({ baseURL: '/api/v1', withCredentials: true })
 
-  // Track if we're currently refreshing to prevent infinite loops
-  let isRefreshing = false
-  let failedQueue: Array<{ resolve: Function; reject: Function }> = []
+type Config = InternalAxiosRequestConfig & { sentToken?: string | null; retried?: boolean }
 
-  const processQueue = (error: Error | null = null) => {
-    failedQueue.forEach((prom) => {
-      if (error) {
-        prom.reject(error)
-      } else {
-        prom.resolve(null)
-      }
-    })
-    isRefreshing = false
-    failedQueue = []
+apiClient.interceptors.request.use((config: Config) => {
+  config.sentToken = useAuthStore.getState().token
+  if (config.sentToken) config.headers.Authorization = `Bearer ${config.sentToken}`
+  return config
+})
+
+apiClient.interceptors.response.use(undefined, async (error: unknown) => {
+  if (!(error instanceof AxiosError) || !error.response) throw error
+  const { status, data, headers } = error.response
+  const config = error.config as Config | undefined
+  if (status === 401 && config?.sentToken && !config.retried) {
+    config.retried = true
+    await replaceToken(config.sentToken)
+    return apiClient(config)
   }
-
-  // Request interceptor: Add Authorization header
-  client.interceptors.request.use(
-    (config: InternalAxiosRequestConfig) => {
-      const authStore = useAuthStore.getState()
-      if (authStore.token) {
-        config.headers.Authorization = `Bearer ${authStore.token}`
-      }
-      return config
-    },
-    (error) => {
-      return Promise.reject(error)
-    }
-  )
-
-  // Response interceptor: Handle 401 and refresh token
-  client.interceptors.response.use(
-    (response) => response,
-    async (error: AxiosError) => {
-      const originalRequest = error.config as InternalAxiosRequestConfig & {
-        _retry?: boolean
-      }
-
-      // If error is 401 and we haven't retried yet
-      if (error.response?.status === 401 && !originalRequest._retry) {
-        if (isRefreshing) {
-          // Queue the request until refresh completes
-          return new Promise((resolve, reject) => {
-            failedQueue.push({
-              resolve: () => resolve(client(originalRequest)),
-              reject,
-            })
-          })
-        }
-
-        originalRequest._retry = true
-        isRefreshing = true
-
-        try {
-          // Try to refresh token
-          const authStore = useAuthStore.getState()
-          await authStore.refreshToken()
-
-          // Retry original request with new token
-          processQueue()
-          return client(originalRequest)
-        } catch (refreshError) {
-          // Refresh failed, redirect to login
-          const authStore = useAuthStore.getState()
-          authStore.logout()
-          processQueue(refreshError as Error)
-          window.location.href = '/login'
-          return Promise.reject(refreshError)
-        }
-      }
-
-      return Promise.reject(error)
-    }
-  )
-
-  return client
-}
-
-export const apiClient = createApiClient()
+  throw apiError(status, data, headers['retry-after'])
+})

@@ -1,0 +1,64 @@
+/* For form.tsx. Help text is lighter than --color-muted, which cannot be read on black */
+.form-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 16px; max-width: 480px; }
+.form-field label, .form-label {
+  font-size: 12px; color: #A0A0A0; text-transform: uppercase; letter-spacing: 0.06em;
+}
+.form-field input, .form-field select, .data-table select {
+  min-height: 44px; width: 100%; padding: 8px 12px; font-size: 14px;
+  background: var(--color-background); color: var(--color-text); border: var(--border-stark);
+}
+.form-field input:read-only { color: #A0A0A0; }
+.form-field :focus-visible, .form-check :focus-visible, .form-button:focus-visible,
+.data-table select:focus-visible, .sections > nav button:focus-visible {
+  outline: 2px solid var(--color-primary); outline-offset: 2px;
+}
+.form-help { font-size: 12px; line-height: 1.5; color: #A0A0A0; }
+.form-help code { color: var(--color-text); }
+.form-check { display: flex; align-items: center; gap: 8px; min-height: 44px; margin-bottom: 16px; font-size: 14px; }
+
+.form-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 12px; }
+.form-row > .form-field { flex: 0 1 240px; }
+.form-row > .form-button { margin-bottom: 16px; }
+.form-panel {
+  padding: 16px 16px 0; margin-bottom: 24px; max-width: 880px;
+  background: var(--color-surface); border: var(--border-stark);
+}
+
+.form-button { min-height: 44px; padding: 8px 16px; font-size: 12px; transition: opacity 150ms; }
+.form-button:disabled { opacity: 0.5; cursor: not-allowed; }
+.form-button-primary { color: var(--color-primary); border: 1px solid var(--color-primary); }
+.form-button-plain { color: var(--color-text); }
+.form-button-danger { color: #FF6B4A; border: 1px solid #FF6B4A; }
+
+.form-error, .form-warning, .form-success {
+  margin: 0 0 16px; padding: 12px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.form-error { color: #FF6B4A; border: 1px solid var(--color-alert); }
+.form-warning { color: var(--color-warning); border: 1px solid var(--color-warning); }
+.form-success { color: var(--color-success); border: 1px solid var(--color-success); }
+.form-secret {
+  margin: 0 0 16px; padding: 12px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--color-primary); background: var(--color-background); border: var(--border-stark);
+}
+.form-skeleton { height: 44px; margin-bottom: 4px; background: var(--color-surface); }
+
+.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.data-table th {
+  padding: 8px 12px; text-align: left; font-size: 12px; font-weight: 400;
+  color: #A0A0A0; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: var(--border-stark);
+}
+.data-table td { padding: 4px 12px; height: 52px; overflow-wrap: anywhere; border-bottom: var(--border-stark); }
+
+.sections { display: grid; grid-template-columns: 200px minmax(0, 1fr); min-height: 100vh; }
+.sections > nav { background: var(--color-surface); border-right: var(--border-stark); }
+.sections > nav button {
+  display: block; width: 100%; min-height: 44px; padding: 8px 16px; font-size: 12px; text-align: left;
+  border: 0; border-left: 2px solid transparent; border-bottom: var(--border-stark);
+}
+.sections > nav button[aria-current='true'] {
+  color: var(--color-primary); border-left-color: var(--color-primary); background: var(--color-background);
+}
+.section { padding: 24px; }
+.section > h2 { margin-bottom: 16px; font-size: 20px; color: var(--color-primary); }
+.section > p { max-width: 640px; margin: 0 0 16px; font-size: 13px; line-height: 1.5; color: #A0A0A0; }
+.form-panel > .form-help { margin: 0 0 16px; }

@@ -6,7 +6,7 @@
   **Open-Source Extended Detection & Response for LLM-Integrated Systems**
 
   [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-  [![Go Version](https://img.shields.io/badge/go-1.24+-00ADD8?logo=go)](https://golang.org/)
+  [![Go Version](https://img.shields.io/badge/go-1.26+-00ADD8?logo=go)](https://golang.org/)
   [![TypeScript](https://img.shields.io/badge/typescript-5.4+-3178C6?logo=typescript)](https://www.typescriptlang.org/)
   [![Python](https://img.shields.io/badge/python-3.10+-3776AB?logo=python)](https://www.python.org/)
 
@@ -47,54 +47,55 @@ Every signal across all 11 layers shares the same `ArgusSignal` protobuf envelop
 
 **Linux / macOS:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kairos-dev-kairos-ecl/Argus/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kairos-dev-kairos-ecl/Argus/main/install.sh | sh
 ```
 
-**Windows (PowerShell — run as Administrator):**
+**Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/kairos-dev-kairos-ecl/Argus/main/install.ps1 | iex
 ```
 
-**Docker:**
+Both need Docker Engine 28 or later with Compose, and 8 GB of memory. They start Argus with its databases and write random passwords to `~/.argus/.env`. Run them again to update.
+
+**From a clone,** this builds and starts what is in it:
 ```bash
-docker pull ghcr.io/kairos-dev-kairos-ecl/argus:latest
+git clone https://github.com/kairos-dev-kairos-ecl/Argus.git
+cd Argus
+./install.sh --local      # Windows: .\install.ps1 -Local
 ```
 
-Or grab a binary directly from [Releases](https://github.com/kairos-dev-kairos-ecl/Argus/releases/latest) — Linux amd64/arm64, macOS amd64/arm64, Windows amd64.
+Programs without Docker are on the [release page](https://github.com/kairos-dev-kairos-ecl/Argus/releases/latest). They need PostgreSQL, ClickHouse and Redis: see [`docs/configuration.md`](docs/configuration.md).
 
 ---
 
 ## Quick Start
 
-### Docker Compose (full stack)
+### Create the first admin
+
+Open `http://localhost:8080/setup`. It asks for a code, so that a stranger who finds the server first cannot become its admin. The code is in the log. In the folder with `docker-compose.yml` (`~/.argus`, or your clone):
 
 ```bash
-git clone https://github.com/kairos-dev-kairos-ecl/Argus.git
-cd Argus
-
-# Start Argus + ClickHouse + PostgreSQL + Redis
-docker compose up -d
-
-# Verify all services are healthy
-curl http://localhost:8080/health
-# → {"status":"healthy","clickhouse":{"status":"ok"},"postgres":{"status":"ok"},"redis":{"status":"ok"}}
+docker compose logs argus-server | grep setup_code | tail -n 1
 ```
 
-Open `http://localhost:8080` for the first-run setup wizard. It creates the admin account and your first API key.
+Setup creates the admin, your first app and an API key for it. It shows the key once. Keep it:
+
+```bash
+export ARGUS_API_KEY=argus_sk_...
+```
 
 ### Send your first signal
 
 ```bash
 curl -X POST http://localhost:8080/v1/signals \
-  -H "X-Argus-API-Key: argus_sk_YOUR_KEY" \
+  -H "X-Argus-API-Key: $ARGUS_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "signal_id": "sig-001",
     "trace_id":  "trace-test-001",
-    "layer":     4,
-    "category":  "inference.latency.normal",
-    "severity":  "INFO",
-    "source":    {"app_id": "my-app"}
+    "layer":     "L5_OUTPUT_DECODING",
+    "category":  "inference.completion",
+    "severity":  "INFO"
   }'
 # → {"accepted":1,"rejected":0}
 ```
@@ -102,23 +103,25 @@ curl -X POST http://localhost:8080/v1/signals \
 ### Python SDK
 
 ```python
-from sdk.client import ArgusClient
-from sdk.signal_builder import SignalBuilder
 import asyncio
+import os
+
+from sdk import ArgusClient, Layer, Severity
 
 async def main():
-    client = ArgusClient(base_url="http://localhost:8080", api_key="argus_sk_...")
-    signal = (
-        SignalBuilder()
-        .layer(4).category("inference.latency.normal").severity("INFO")
-        .trace_id("trace-001").source(app_id="my-app")
-        .l4_context(model_id="gpt-4o", latency_ms=320, prompt_tokens=128, completion_tokens=64)
-        .build()
-    )
-    print(await client.ingest([signal]))  # {"accepted": 1, "rejected": 0}
+    async with ArgusClient("http://localhost:8080", api_key=os.environ["ARGUS_API_KEY"]) as client:
+        await client.emit_signal(
+            layer=Layer.L5_OUTPUT_DECODING,
+            category="inference.completion",
+            severity=Severity.INFO,
+            context={"input_tokens": 128, "output_tokens": 64, "finish_reason": "stop"},
+            duration_ms=320,
+        )
 
 asyncio.run(main())
 ```
+
+There is no package on PyPI yet. Run this in a clone, after `pip install "protobuf>=6.31.1" "httpx>=0.27"`. Signals are sent in the background, and closing the client sends the rest. If Argus is down, your program goes on.
 
 ---
 
@@ -184,7 +187,7 @@ SDK / Apps (Python · TypeScript · gRPC · HTTP · OTLP)
 
 ### Operator Interfaces
 - **React Dashboard** (`web/`) — 22 pages: Signals, Traces, Alerts, Rules, Incidents (MITRE ATLAS), Users, Audit, API Keys, IAM, Settings
-- **bubbletea TUI** (`argus behaviour`) — run list, span tree detail, side-by-side run comparison, layer badges, deviation colouring
+- **Terminal UI** (`argus tui`) — signals, traces, alerts, rules, users and the audit log
 
 ### Notifications
 - Dispatcher with adapters: Slack, PagerDuty, Email, Webhook, Syslog
@@ -197,9 +200,9 @@ SDK / Apps (Python · TypeScript · gRPC · HTTP · OTLP)
 .
 ├── cmd/argus/               CLI entry points (Cobra)
 │   ├── main.go              Root command + dispatch
-│   ├── server.go            `argus server` — full stack
+│   ├── server.go            `argus server start`, `argus server status`
 │   ├── api.go               HTTP router + route registration
-│   └── tui/                 bubbletea TUI (selector + behaviour screens)
+│   └── tui/                 Terminal UI (bubbletea)
 ├── internal/
 │   ├── ingest/              Receivers, queue, batch writer, auth
 │   ├── pipeline/            7-stage processing chain
@@ -207,7 +210,6 @@ SDK / Apps (Python · TypeScript · gRPC · HTTP · OTLP)
 │   ├── auth/                JWT, CSRF, RBAC, TOTP, session management
 │   ├── baseline/            Async baseline engine + session drift scoring
 │   ├── trace/               RunReconstructor, TimelineBuilder
-│   ├── api/                 HTTP handlers (behaviour, query, auth, etc.)
 │   ├── detection/           Rule evaluator (Kairos sidecar integration)
 │   ├── notify/              Notification dispatcher + adapters
 │   └── rules/               Built-in YAML detection rules
@@ -234,33 +236,9 @@ SDK / Apps (Python · TypeScript · gRPC · HTTP · OTLP)
 
 ## Configuration
 
-Argus reads `argus.yaml` in the current directory. All keys can be overridden with `ARGUS_`-prefixed environment variables.
+With Docker Compose, the settings are in `.env`; `.env.example` describes them. Otherwise they come from environment variables such as `ARGUS_DATABASE_POSTGRES_DSN`, or from `argus.yaml`. All of them are in [`docs/configuration.md`](docs/configuration.md).
 
-```yaml
-server:
-  http_addr: "localhost:8080"
-  grpc_addr: "localhost:5001"
-
-storage:
-  clickhouse:
-    addr:     "localhost:9000"
-    database: "default"
-  postgres:
-    dsn: "postgres://argus:argus@localhost:5432/argus"
-  redis:
-    addr: "localhost:6379"
-
-ingest:
-  queue_capacity: 100000
-  batch_size:     500
-  flush_interval: "2s"
-
-logging:
-  level:  "info"
-  format: "json"
-```
-
-Full reference: [`docs/configuration.md`](docs/configuration.md)
+By default Argus is reachable only from the computer it runs on. Before you open it to a network, read [Opening Argus to a network](docs/configuration.md#opening-argus-to-a-network).
 
 ---
 
@@ -270,28 +248,28 @@ Full reference: [`docs/configuration.md`](docs/configuration.md)
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| POST | `/v1/signals` | `X-Argus-API-Key` | Ingest one or more signals |
-| POST | `/v1/traces` | None | OTLP trace bridge |
-| POST | `/v1/metrics` | None | OTLP metrics bridge |
-| STREAM | gRPC `IngestService/StreamSignals` | Bearer metadata | High-throughput gRPC stream |
+| POST | `/v1/signals` | API key with `signals:write` | One or more signals |
+| POST | `/v1/traces`, `/v1/metrics` | API key with `signals:write` | OpenTelemetry, only `argus ingest` |
+| STREAM | gRPC `IngestService/StreamSignals` | The same key as Bearer metadata | Only `argus ingest` |
 
 ### Query
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| GET | `/v1/signals` | None | Query signals (app_id, layer, severity, time range, cursor) |
-| GET | `/api/v1/traces/recent` | JWT | Recent run list for an app |
-| GET | `/api/v1/traces/{id}/graph` | JWT | Span tree (nodes + edges + meta) |
-| GET | `/api/v1/conversations/{id}/behaviour` | JWT | Timeline + session drift score |
+| GET | `/v1/signals` | Login, or API key with `signals:read` | Query signals (app_id, layer, severity, time range, cursor) |
+| GET | `/v1/signals/stream` | Login | New signals as they arrive (WebSocket) |
+| GET | `/api/v1/traces/{id}` | Login | A trace |
+| POST | `/api/v1/query` | Login as admin or analyst | SQL |
 
 ### Auth
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/api/v1/auth/csrf-token` | None | Fetch CSRF token (sets cookie) |
-| POST | `/api/v1/auth/login` | CSRF | Login → access_token + refresh cookie |
-| POST | `/api/v1/auth/refresh` | Refresh cookie | Rotate tokens |
-| POST | `/api/v1/auth/logout` | JWT | Revoke session |
+| POST | `/api/v1/auth/login` | CSRF | Access token and refresh cookie, or `mfa_token` |
+| POST | `/api/v1/auth/mfa/challenge` | CSRF | The second step of a login with MFA |
+| POST | `/api/v1/auth/refresh` | Refresh cookie | New access token |
+| POST | `/api/v1/auth/logout` | CSRF, refresh cookie | End the session |
 
 Full auth protocol: see `CLAUDE.md` → Auth Client Protocol section.
 
@@ -300,12 +278,12 @@ Full auth protocol: see `CLAUDE.md` → Auth Client Protocol section.
 ## Building from Source
 
 ```bash
+# Dashboard, which becomes part of the program
+(cd web && npm ci && npm run build)
+
 # Go binary
 go build -o ./argus ./cmd/argus
 ./argus --help
-
-# Frontend
-cd web && npm install && npm run build
 
 # Regenerate protobuf stubs (requires buf CLI)
 buf generate
@@ -341,6 +319,7 @@ golangci-lint run
 | [`docs/architecture.md`](docs/architecture.md) | Processing pipeline, storage, auth, TUI internals |
 | [`docs/signal-taxonomy.md`](docs/signal-taxonomy.md) | All 11 layers, fields, categories, severity |
 | [`docs/configuration.md`](docs/configuration.md) | Full config reference, environment variables |
+| [`docs/security.md`](docs/security.md) | Roles, upgrades from 1.0.0, known gaps |
 | [`docs/contributing.md`](docs/contributing.md) | Code conventions, PR workflow, security policy |
 | [`docs/worktree-workflow.md`](docs/worktree-workflow.md) | Branch model and development worktree structure |
 

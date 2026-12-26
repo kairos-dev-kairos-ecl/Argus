@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import axios from 'axios'
+import { apiClient } from '../../lib/axios-client'
 
 type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info'
 type Layer = 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'L6' | 'L7' | 'L8' | 'L9' | 'L10'
@@ -36,7 +36,7 @@ export const RetentionSettings: React.FC = () => {
   const handleSave = async () => {
     setIsSaving(true)
     try {
-      await axios.post('/api/v1/settings/retention', policy)
+      await apiClient.post('/settings/retention', policy)
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
     } catch (error) {

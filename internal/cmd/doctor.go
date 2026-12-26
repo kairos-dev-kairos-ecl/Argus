@@ -6,10 +6,14 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"go.uber.org/zap"
+
+	"github.com/argusxdr/argus/internal/httpx"
 )
 
 // DoctorCmd checks system dependencies, connectivity, and Argus health
@@ -135,9 +139,14 @@ func checkArgusAPI(logger *zap.Logger) bool {
 	defer cancel()
 
 	d := &net.Dialer{}
-	conn, err := d.DialContext(ctx, "tcp", "localhost:9090")
+	addr := viper.GetString("server.http.addr")
+	if addr == "" {
+		addr = "localhost:8080" // the default of argus api
+	}
+	addr = strings.TrimPrefix(httpx.LocalURL(addr), "http://")
+	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		fmt.Printf("\n  → Argus API unreachable at localhost:9090\n")
+		fmt.Printf("\n  → Argus API unreachable at %s\n", addr)
 		return false
 	}
 	conn.Close()

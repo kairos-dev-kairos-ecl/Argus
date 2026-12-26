@@ -25,6 +25,22 @@ func (cfg Config) TrustedOrigins() []string {
 	return origins
 }
 
+// contentPolicy is what the pages of the dashboard may load and do. Other answers
+// have it too, where it does no harm.
+var contentPolicy = strings.Join([]string{
+	"default-src 'self'",
+	"script-src 'self'",
+	// CodeMirror adds <style> elements, and the tooltips of ECharts have style
+	// attributes
+	"style-src 'self' 'unsafe-inline'",
+	"img-src 'self' data:", // the QR code for MFA
+	"connect-src 'self'",   // with the live stream: 'self' includes ws and wss
+	"object-src 'none'",
+	"base-uri 'none'",
+	"form-action 'self'",
+	"frame-ancestors 'none'",
+}, "; ")
+
 // headers sets the headers that every answer has. A handler can replace them.
 func (cfg Config) headers(next http.Handler) http.Handler {
 	https := strings.HasPrefix(cfg.PublicURL, "https://")
@@ -32,7 +48,7 @@ func (cfg Config) headers(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", contentPolicy)
 		if https {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}

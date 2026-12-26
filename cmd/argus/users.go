@@ -60,7 +60,8 @@ var usersResetPasswordCmd = &cobra.Command{
 	Use:   "reset-password <email>",
 	Short: "Set a new password for a user",
 	Long: `Set a new password for a user, sign them out everywhere, and unlock the account if
-wrong passwords locked it. ` + aboutPasswords,
+wrong passwords locked it. Their API keys keep working: revoke those in the dashboard if
+somebody else may have them. ` + aboutPasswords,
 	Args: cobra.ExactArgs(1),
 	RunE: withAccounts(resetPassword),
 }

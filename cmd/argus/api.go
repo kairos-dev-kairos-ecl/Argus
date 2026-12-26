@@ -30,6 +30,7 @@ import (
 	"github.com/argusxdr/argus/internal/secrets"
 	httpserver "github.com/argusxdr/argus/internal/server"
 	"github.com/argusxdr/argus/internal/storage"
+	webui "github.com/argusxdr/argus/web"
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
@@ -103,6 +104,7 @@ func init() {
 	viper.BindEnv("detection.rules_dir", "ARGUS_DETECTION_RULES_DIR")
 	apiCmd.Flags().String("redis-addr", "localhost:6379", "Redis address (host:port)")
 	viper.BindEnv("redis.addr", "ARGUS_REDIS_ADDR")
+	viper.BindEnv("redis.password", "ARGUS_REDIS_PASSWORD") // no flag: other users can see command lines
 
 	// Logging flags
 	apiCmd.Flags().Bool("dev", false, "Development mode: more verbose logging, and requests from the Vite server on localhost:5173 are allowed")
@@ -224,11 +226,7 @@ func addressSettings() (publicURL string, trustedProxies []string, err error) {
 // one, or else where the server listens.
 func setupAddress(publicURL, httpAddr string) string {
 	if publicURL == "" {
-		host, port, err := net.SplitHostPort(httpAddr)
-		if ip := net.ParseIP(host); err == nil && (host == "" || (ip != nil && ip.IsUnspecified())) {
-			httpAddr = net.JoinHostPort("localhost", port) // it listens on every address
-		}
-		publicURL = "http://" + httpAddr
+		publicURL = httpx.LocalURL(httpAddr)
 	}
 	return publicURL + "/setup"
 }
@@ -417,10 +415,10 @@ func runAPI(cmd *cobra.Command, args []string) error {
 	}
 
 	// Redis client for dedup + incident correlation
-	redisAddr := viper.GetString("redis.addr")
+	redisAddr, redisPassword := viper.GetString("redis.addr"), viper.GetString("redis.password")
 	var redisClient *redis.Client
 	if redisAddr != "" {
-		redisClient = redis.NewClient(&redis.Options{Addr: redisAddr, ContextTimeoutEnabled: true})
+		redisClient = redis.NewClient(&redis.Options{Addr: redisAddr, Password: redisPassword, ContextTimeoutEnabled: true})
 		if pingErr := redisClient.Ping(ctx).Err(); pingErr != nil {
 			log.Warn("Redis unavailable — dedup and incident correlation disabled", zap.Error(pingErr))
 			redisClient = nil
@@ -497,7 +495,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 
 	// Without Redis the handler counts by itself
 	if redisAddr != "" {
-		limiter := resilience.NewFallbackLimiter(redisAddr, log)
+		limiter := resilience.NewFallbackLimiter(redisAddr, redisPassword, log)
 		defer limiter.Close()
 		queryHandler.SetRateLimiter(limiter)
 	}
@@ -572,7 +570,14 @@ func runAPI(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	handler, err := newRouter(routerCfg, queryHandler, wsHandler, postSignals, httpserver.NewHealth(checks, log)).Build()
+	dashboard, err := httpserver.NewDashboard(webui.Files())
+	if err != nil {
+		return err
+	}
+	if !dashboard.Built() {
+		log.Warn("this program was built without the dashboard, so there is only the API")
+	}
+	handler, err := newRouter(routerCfg, queryHandler, wsHandler, postSignals, httpserver.NewHealth(checks, log), dashboard).Build()
 	if err != nil {
 		return err
 	}
@@ -647,7 +652,7 @@ func runAPI(cmd *cobra.Command, args []string) error {
 
 // newRouter returns every route of the server. There is no other way to add one.
 func newRouter(cfg httpserver.Config, query *ingest.QueryHandler, ws *ingest.WebSocketHandler,
-	postSignals http.HandlerFunc, health *httpserver.Health) *httpserver.Router {
+	postSignals http.HandlerFunc, health *httpserver.Health, dashboard *httpserver.Dashboard) *httpserver.Router {
 	router := httpserver.New(cfg)
 	query.RegisterRoutes(router)
 
@@ -663,5 +668,8 @@ func newRouter(cfg httpserver.Config, query *ingest.QueryHandler, ws *ingest.Web
 	// Token bucket per API key
 	limit := resilience.NewAPIKeyTokenBucketLimiter(10000, 100).Middleware()
 	router.Handle("POST", "/v1/signals", httpserver.APIKey("signals:write"), limit(postSignals))
+
+	router.Handle("GET", httpserver.Fallback, httpserver.Public(), dashboard)
+	router.Handle("HEAD", httpserver.Fallback, httpserver.Public(), dashboard)
 	return router
 }

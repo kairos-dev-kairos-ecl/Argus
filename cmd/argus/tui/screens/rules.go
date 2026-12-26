@@ -3,33 +3,21 @@
 // Cross-screen contract: Enter=open, Esc=back, /=filter, r=refresh, ?=help (global), q=quit (global)
 //
 // Local bindings:
-//   tab      — switch between list pane and YAML preview pane [DEVIATION: tab is normally global cycle;
-//              here tab is captured by the rules screen for pane switching; global tab is not reached]
-//   enter    — select rule and open YAML preview (compliant: enter=open)
+//   enter    — scroll the text of the selected rule (compliant: enter=open)
+//   esc      — back to the list (compliant: esc=back)
 //   e        — open selected rule in $EDITOR [DEVIATION: screen-specific, no contract conflict]
 //   t        — toggle rule enabled/disabled [DEVIATION: screen-specific, no contract conflict]
 //   r        — refresh rule list (compliant: r=refresh)
 
 package screens
 
-// Security constraints for $EDITOR invocation (MANDATORY — verified by test):
-//
-//  1. Temp directory: os.MkdirTemp(homeDir, "argus-rule-*") where homeDir
-//     comes from os.UserHomeDir(). NEVER os.TempDir() or /tmp/ directly.
-//  2. Dir permissions: 0700 (owner-only rwx).
-//  3. File permissions: 0600 (owner-only rw). Use os.WriteFile(path, data, 0600).
-//  4. Editor invocation: exec.Command(editorBin, tmpFile) directly.
-//     NEVER exec.Command("sh", "-c", ...) or exec.Command("bash", "-c", ...).
-//  5. editorBin resolved via exec.LookPath(os.Getenv("EDITOR")); fallback: vi → nano → notepad.
-//  6. Always defer os.RemoveAll(tmpDir) regardless of editor exit code.
-//  7. No Bearer token or file path in any log or status message.
-
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"strings"
+	"slices"
+	"strconv"
 
 	"github.com/argusxdr/argus/cmd/argus/tui/api"
 	"github.com/argusxdr/argus/cmd/argus/tui/components"
@@ -39,6 +27,7 @@ import (
 	"github.com/charmbracelet/bubbles/table"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 // RulesLoadedMsg carries the list of detection rules.
@@ -55,9 +44,11 @@ type RuleSelectedMsg struct {
 
 // RuleUpdatedMsg is returned after an $EDITOR session completes.
 type RuleUpdatedMsg struct {
-	RuleID  string
-	NewYAML string
-	Err     error
+	RuleID    string
+	NewYAML   string
+	Unchanged bool // nothing was sent to the server
+	Err       error
+	draft     *ruleDraft // with Err: what the user has written
 }
 
 // RuleToggleResultMsg is returned after toggling a rule's enabled state.
@@ -83,22 +74,19 @@ const (
 	rulesConfirmToggle                    // enable/disable toggle
 )
 
-var rulesTableColumns = []table.Column{
-	{Title: "NAME", Width: 28},
-	{Title: "SEV", Width: 7},
-	{Title: "STATUS", Width: 10},
+// ruleColumns returns the columns for a window, in which the text needs a place too.
+func ruleColumns(windowWidth int) []table.Column {
+	return []table.Column{
+		{Title: "NAME", Width: max(12, min(windowWidth-59, 28))},
+		{Title: "SEV", Width: 7},
+		{Title: "STATUS", Width: 10},
+	}
 }
 
 // RulesModel is the Bubbletea model for the Detection Rules screen.
 //
-// Layout:
-//
-//	┌─ Rules ──────────────────────────────────────────────────────────┐
-//	│ [List pane 1/3]    │  [YAML preview pane 2/3]                   │
-//	│ name     sev  ok   │  name: payment_rate_spike                  │
-//	│ ...               │  description: …                            │
-//	└───────────────────────────────────────────────────────────────────┘
-//	 [↑↓] select  [e] edit  [t] toggle  [tab] switch pane  [?] help
+// The list is on the left. On the right is the text of the rule that is highlighted in
+// it, which is the one that keys apply to.
 type RulesModel struct {
 	apiClient     *api.Client
 	rules         []api.Rule
@@ -112,6 +100,10 @@ type RulesModel struct {
 	confirmAction rulesConfirmAction
 	confirmModal  components.Modal
 	statusMsg     string // brief non-sensitive status ("Rule updated")
+	working       bool   // a rule is being edited or toggled
+	width, height int    // of the window
+	// drafts are texts that could not be saved, by rule. A new session has none
+	drafts map[string]ruleDraft
 }
 
 // NewRulesModel creates the rules screen.
@@ -120,16 +112,18 @@ func NewRulesModel(apiClient *api.Client) RulesModel {
 	sp.Style = theme.Subtle
 	sp.Spinner = spinner.Dot
 
-	vp := viewport.New(60, 30)
-
-	return RulesModel{
+	m := RulesModel{
 		apiClient:  apiClient,
-		table:      components.NewTable(rulesTableColumns, nil),
-		preview:    vp,
+		table:      components.NewTable(ruleColumns(0), nil),
+		width:      140,
+		height:     40,
+		drafts:     map[string]ruleDraft{},
 		activePane: rulesPaneList,
 		loading:    true,
 		spinner:    sp,
 	}
+	m.layout()
+	return m
 }
 
 // Init fetches the rule list.
@@ -163,133 +157,30 @@ func (m RulesModel) toggleRule(rule api.Rule) tea.Cmd {
 	newEnabled := !rule.Enabled
 	ruleID := rule.ID
 	return func() tea.Msg {
-		body := map[string]interface{}{"enabled": newEnabled}
-		if err := client.Post(context.Background(), fmt.Sprintf("/api/v1/rules/%s/toggle", ruleID), body, nil); err != nil {
+		if err := setEnabled(context.Background(), client, ruleID, newEnabled); err != nil {
 			return RuleToggleResultMsg{RuleID: ruleID, Err: err}
 		}
 		return RuleToggleResultMsg{RuleID: ruleID, Enabled: newEnabled}
 	}
 }
 
-// editorCmd suspends bubbletea, opens the selected rule's YAML in $EDITOR,
-// reads back the modified content, and emits a RuleUpdatedMsg.
-//
-// SECURITY INVARIANTS (verified by TestRulesModel_EditorSecurity_*):
-//   - Temp dir created via os.MkdirTemp(homeDir, "argus-rule-*"), NOT os.TempDir()
-//   - Dir mode 0700, file mode 0600
-//   - Editor forked directly via exec.Command(editorBin, file), NOT via "sh -c"
-//   - editorBin from os.Getenv("EDITOR"), fallback vi → nano → notepad
-//   - os.RemoveAll deferred unconditionally
-func editorCmd(rule api.Rule, apiClient *api.Client) tea.Cmd {
-	return tea.ExecProcess(buildEditorCommand(rule), func(err error) tea.Msg {
-		if err != nil {
-			return RuleUpdatedMsg{RuleID: rule.ID, Err: err}
-		}
-		// The file path was set up in buildEditorCommand; we need a closure to
-		// communicate back. Use execEditorAndRead instead for the real path.
-		return RuleUpdatedMsg{RuleID: rule.ID, NewYAML: ""}
-	})
+// setEnabled changes one field of a rule. The server replaces the rule by what it is
+// sent, so all the others have to go with it, as they are now.
+func setEnabled(ctx context.Context, client *api.Client, ruleID string, enabled bool) error {
+	path := rulePath(ruleID)
+	var rule map[string]json.RawMessage
+	if err := client.Get(ctx, path, &rule); err != nil {
+		return err
+	}
+	if rule == nil {
+		return errors.New("the server has no definition of this rule")
+	}
+	rule["enabled"] = json.RawMessage(strconv.FormatBool(enabled))
+	return client.Put(ctx, path, rule, nil)
 }
 
-// launchEditor is the real editor entry point — creates a secure temp file,
-// opens the editor, reads back the result, and cleans up.
-//
-// SECURITY: Uses os.MkdirTemp under homeDir (not os.TempDir), dir 0700, file 0600,
-// exec.Command(editorBin, file) — never "sh -c".
-func launchEditor(rule api.Rule, apiClient *api.Client) tea.Cmd {
-	return func() tea.Msg {
-		homeDir, err := os.UserHomeDir()
-		if err != nil {
-			return RuleUpdatedMsg{RuleID: rule.ID, Err: fmt.Errorf("rules: home dir: %w", err)}
-		}
-
-		// SECURITY CONSTRAINT 1 & 2: temp dir under home, mode 0700.
-		tmpDir, err := os.MkdirTemp(homeDir, "argus-rule-*")
-		if err != nil {
-			return RuleUpdatedMsg{RuleID: rule.ID, Err: fmt.Errorf("rules: create temp dir: %w", err)}
-		}
-		// SECURITY: always clean up, regardless of outcome.
-		defer os.RemoveAll(tmpDir) //nolint:errcheck
-
-		tmpFile := tmpDir + string(os.PathSeparator) + "rule.yaml"
-
-		// SECURITY CONSTRAINT 3: file mode 0600.
-		if err := os.WriteFile(tmpFile, []byte(rule.YAML), 0600); err != nil {
-			return RuleUpdatedMsg{RuleID: rule.ID, Err: fmt.Errorf("rules: write temp file: %w", err)}
-		}
-
-		// SECURITY CONSTRAINT 3 & 5: resolve editor via LookPath.
-		editorBin, lookErr := resolveEditor()
-		if lookErr != nil {
-			return RuleUpdatedMsg{RuleID: rule.ID, Err: fmt.Errorf("rules: no editor found: %w", lookErr)}
-		}
-
-		// SECURITY CONSTRAINT 4: exec.Command directly — NEVER "sh -c".
-		cmd := exec.Command(editorBin, tmpFile) //nolint:gosec
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-
-		if err := cmd.Run(); err != nil {
-			return RuleUpdatedMsg{RuleID: rule.ID, Err: fmt.Errorf("rules: editor exited with error: %w", err)}
-		}
-
-		// Read back the edited YAML.
-		newYAML, err := os.ReadFile(tmpFile) //nolint:gosec
-		if err != nil {
-			return RuleUpdatedMsg{RuleID: rule.ID, Err: fmt.Errorf("rules: read temp file: %w", err)}
-		}
-
-		// Push update to API if client is available.
-		if apiClient != nil {
-			body := map[string]string{"yaml": string(newYAML)}
-			if err := apiClient.Post(context.Background(), fmt.Sprintf("/api/v1/rules/%s", rule.ID), body, nil); err != nil {
-				return RuleUpdatedMsg{RuleID: rule.ID, Err: err}
-			}
-		}
-
-		return RuleUpdatedMsg{RuleID: rule.ID, NewYAML: string(newYAML)}
-	}
-}
-
-// resolveEditor returns the absolute path of the editor binary.
-// Priority: $EDITOR → vi → nano → notepad.
-// SECURITY: uses exec.LookPath only — never exec "sh -c".
-func resolveEditor() (string, error) {
-	// Try EDITOR env var first.
-	if envEditor := os.Getenv("EDITOR"); envEditor != "" {
-		if path, err := exec.LookPath(envEditor); err == nil {
-			return path, nil
-		}
-	}
-	// Fallback chain.
-	for _, candidate := range []string{"vi", "nano", "notepad"} {
-		if path, err := exec.LookPath(candidate); err == nil {
-			return path, nil
-		}
-	}
-	return "", fmt.Errorf("no editor found (set $EDITOR)")
-}
-
-// buildEditorCommand is used by the ExecProcess path (alt approach).
-func buildEditorCommand(rule api.Rule) *exec.Cmd {
-	// SECURITY: exec.Command directly with binary resolved from $EDITOR or fallback.
-	editorBin, err := resolveEditor()
-	if err != nil {
-		editorBin = "vi" // safe fallback for ExecProcess path
-	}
-
-	// Note: in ExecProcess we can't pass the file path through cleanly because
-	// the temp file must be created before the process starts. The real secure
-	// path is launchEditor() above. This function returns a placeholder for
-	// ExecProcess plumbing only.
-	_ = rule
-	cmd := exec.Command(editorBin) //nolint:gosec
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd
-}
+// CapturesKeys reports whether a question waits for a key.
+func (m RulesModel) CapturesKeys() bool { return m.confirmAction != rulesConfirmNone }
 
 // Update implements tea.Model.
 func (m RulesModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -299,6 +190,12 @@ func (m RulesModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // UpdateRules is the type-safe update method.
 func (m RulesModel) UpdateRules(msg tea.Msg) (RulesModel, tea.Cmd) {
+	m, cmd := m.update(msg)
+	m.layout()
+	return m, cmd
+}
+
+func (m RulesModel) update(msg tea.Msg) (RulesModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -306,10 +203,7 @@ func (m RulesModel) UpdateRules(msg tea.Msg) (RulesModel, tea.Cmd) {
 		return m, cmd
 
 	case tea.WindowSizeMsg:
-		m.preview = viewport.New(msg.Width*2/3, msg.Height-6)
-		if m.selectedRule != nil {
-			m.preview.SetContent(m.selectedRule.YAML)
-		}
+		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 
 	case RulesLoadedMsg:
@@ -318,31 +212,63 @@ func (m RulesModel) UpdateRules(msg tea.Msg) (RulesModel, tea.Cmd) {
 			m.err = msg.Err.Error()
 			return m, nil
 		}
+		m.err = ""
 		m.rules = msg.Rules
-		m.table = components.NewTable(rulesTableColumns, m.buildRows())
+		m.table.SetRows(m.buildRows())
+		before := ""
+		if m.selectedRule != nil {
+			before = m.selectedRule.ID
+			if i := slices.IndexFunc(m.rules, func(r api.Rule) bool { return r.ID == before }); i >= 0 {
+				m.table.SetCursor(i)
+			}
+		}
+		m.selectedRule = nil
+		m.follow()
+		if m.selectedRule == nil || m.selectedRule.ID != before {
+			m.confirmAction = rulesConfirmNone // it was about another
+		}
 		return m, nil
 
+	case ruleEditedMsg:
+		m.statusMsg = "Saving…"
+		return m, saveRule(m.apiClient, msg)
+
 	case RuleUpdatedMsg:
-		if msg.Err != nil {
-			m.statusMsg = "Editor error: " + msg.Err.Error()
+		m.working = false
+		_, kept := m.drafts[msg.RuleID]
+		switch {
+		case msg.Err != nil:
+			m.statusMsg = "Edit failed: " + msg.Err.Error()
+			if msg.draft != nil {
+				m.drafts[msg.RuleID] = *msg.draft
+				kept = true
+			}
+			if kept {
+				m.statusMsg += ". Your text is kept: [e] opens it. Save it there to try again, or close it without saving to drop it"
+			}
+			if errors.Is(msg.Err, errRuleChanged) {
+				return m, m.fetchRules()
+			}
+			return m, nil
+		case msg.Unchanged:
+			delete(m.drafts, msg.RuleID)
+			m.statusMsg = "The rule was not changed"
+			if kept {
+				m.statusMsg += ", and your text was dropped"
+			}
 			return m, nil
 		}
+		delete(m.drafts, msg.RuleID)
 		m.statusMsg = "Rule updated"
-		// Update the YAML in the local cache.
 		for i, r := range m.rules {
 			if r.ID == msg.RuleID && msg.NewYAML != "" {
 				m.rules[i].YAML = msg.NewYAML
-				if m.selectedRule != nil && m.selectedRule.ID == msg.RuleID {
-					cp := m.rules[i]
-					m.selectedRule = &cp
-					m.preview.SetContent(cp.YAML)
-				}
 			}
 		}
-		return m, nil
+		return m, m.fetchRules() // its name and state can have changed
 
 	case RuleToggleResultMsg:
-		m.confirmAction = rulesConfirmNone
+		m.working = false
 		if msg.Err != nil {
 			m.statusMsg = "Toggle failed: " + msg.Err.Error()
 			return m, nil
@@ -352,80 +278,53 @@ func (m RulesModel) UpdateRules(msg tea.Msg) (RulesModel, tea.Cmd) {
 				m.rules[i].Enabled = msg.Enabled
 			}
 		}
-		m.table = components.NewTable(rulesTableColumns, m.buildRows())
+		m.table.SetRows(m.buildRows())
 		m.statusMsg = "Rule toggled"
-		return m, nil
+		return m, m.fetchRules() // the text of the rule also says it
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
-
-	// Delegate to active pane.
-	if m.activePane == rulesPanePreview {
-		var cmd tea.Cmd
-		m.preview, cmd = m.preview.Update(msg)
-		return m, cmd
-	}
-
-	t, cmd := m.table.Update(msg)
-	m.table = t
-	return m, cmd
+	return m, nil
 }
 
 func (m RulesModel) handleKey(msg tea.KeyMsg) (RulesModel, tea.Cmd) {
 	// Confirm modal active.
 	if m.confirmAction != rulesConfirmNone {
-		switch msg.String() {
-		case "y", "Y":
-			if m.selectedRule != nil && m.confirmAction == rulesConfirmToggle {
-				rule := *m.selectedRule
-				m.confirmAction = rulesConfirmNone
-				return m, m.toggleRule(rule)
-			}
-			m.confirmAction = rulesConfirmNone
-		default:
-			m.confirmAction = rulesConfirmNone
+		m.confirmAction = rulesConfirmNone
+		if (msg.String() == "y" || msg.String() == "Y") && m.selectedRule != nil {
+			m.working = true
+			return m, m.toggleRule(*m.selectedRule)
 		}
 		return m, nil
 	}
 
 	switch msg.String() {
-	case "tab":
-		if m.activePane == rulesPaneList {
+	case "enter":
+		if m.selectedRule != nil {
 			m.activePane = rulesPanePreview
-		} else {
-			m.activePane = rulesPaneList
 		}
 		return m, nil
 
-	case "enter":
-		// Select rule from list — load full YAML into preview.
-		if m.activePane == rulesPaneList {
-			row := m.table.SelectedRow()
-			if len(row) > 0 {
-				for _, r := range m.rules {
-					if r.Name == row[0] {
-						cp := r
-						m.selectedRule = &cp
-						m.preview.SetContent(r.YAML)
-						m.activePane = rulesPanePreview
-						break
-					}
-				}
-			}
-		}
+	case "esc":
+		m.activePane = rulesPaneList
 		return m, nil
 
 	case "e":
-		if m.selectedRule != nil {
-			rule := *m.selectedRule
-			client := m.apiClient
-			return m, launchEditor(rule, client)
+		if m.selectedRule != nil && !m.working {
+			m.working = true
+			m.statusMsg = "Opening the editor…"
+			var kept *ruleDraft
+			if draft, ok := m.drafts[m.selectedRule.ID]; ok {
+				kept = &draft
+				m.statusMsg = "Opening your text that was not saved…"
+			}
+			return m, openRule(m.apiClient, m.selectedRule.ID, kept)
 		}
 		return m, nil
 
 	case "t":
-		if m.selectedRule != nil {
+		if m.selectedRule != nil && !m.working {
 			statusLabel := "disable"
 			if !m.selectedRule.Enabled {
 				statusLabel = "enable"
@@ -445,32 +344,45 @@ func (m RulesModel) handleKey(msg tea.KeyMsg) (RulesModel, tea.Cmd) {
 	}
 
 	// Delegate to active pane.
+	var cmd tea.Cmd
 	if m.activePane == rulesPanePreview {
-		var cmd tea.Cmd
 		m.preview, cmd = m.preview.Update(msg)
 		return m, cmd
 	}
-
-	t, cmd := m.table.Update(msg)
-	m.table = t
-
-	// Auto-update preview on row change.
-	if m.selectedRule == nil && len(m.rules) > 0 {
-		row := m.table.SelectedRow()
-		if len(row) > 0 {
-			for _, r := range m.rules {
-				if r.Name == row[0] {
-					cp := r
-					m.selectedRule = &cp
-					m.preview.SetContent(r.YAML)
-					break
-				}
-			}
-		}
-	}
-
+	m.table, cmd = m.table.Update(msg)
+	m.follow()
 	return m, cmd
 }
+
+// follow selects the rule that is highlighted in the list. By place, as names need not
+// be unique.
+func (m *RulesModel) follow() {
+	i := m.table.Cursor()
+	if i >= len(m.rules) {
+		return
+	}
+	if m.selectedRule == nil || m.selectedRule.ID != m.rules[i].ID {
+		m.preview.GotoTop()
+	}
+	rule := m.rules[i]
+	m.selectedRule = &rule
+}
+
+// layout shares the window between the list and the text.
+func (m *RulesModel) layout() {
+	columns := ruleColumns(m.width)
+	m.table.SetColumns(columns)
+	fitTable(&m.table, m.height, m.top(), m.bottom())
+	list := lipgloss.Width(m.table.View())
+	m.preview.Width = max(m.width-list-len(rulesGap), 10)
+	// As high as the list with its border, less the name of the rule and an empty line
+	m.preview.Height = lipgloss.Height(m.table.View()) - 2
+	if m.selectedRule != nil {
+		m.preview.SetContent(wrap(m.selectedRule.YAML, m.preview.Width))
+	}
+}
+
+const rulesGap = "  "
 
 func (m RulesModel) buildRows() []table.Row {
 	var rows []table.Row
@@ -484,60 +396,46 @@ func (m RulesModel) buildRows() []table.Row {
 	return rows
 }
 
-// View renders the rules screen.
-func (m RulesModel) View() string {
-	var sb strings.Builder
-
+// top returns what is above the panes.
+func (m RulesModel) top() string {
 	header := theme.Emphasis.Render("Detection Rules")
 	if len(m.rules) > 0 {
 		header += "  " + theme.Muted.Render(fmt.Sprintf("%d rules", len(m.rules)))
 	}
-	sb.WriteString(header)
-	sb.WriteString("\n\n")
+	return header + "\n\n"
+}
 
-	if m.loading {
-		sb.WriteString(m.spinner.View() + " loading…")
-		return theme.Panel.Render(sb.String())
+// bottom returns what is below the panes.
+func (m RulesModel) bottom() string {
+	hints := "[↑↓] select  [enter] scroll text  [e] edit  [t] toggle  [r] refresh  [?] help"
+	if m.activePane == rulesPanePreview {
+		hints = "[↑↓] scroll text  [esc] list  [e] edit  [t] toggle  [r] refresh  [?] help"
+	}
+	return statusText(m.statusMsg, m.width) + theme.Muted.Render(hints)
+}
+
+// View renders the rules screen.
+func (m RulesModel) View() string {
+	switch {
+	case m.loading:
+		return theme.Panel.Render(m.top() + m.spinner.View() + " loading…")
+	case m.err != "":
+		return theme.Panel.Render(m.top() + statusText(m.statusMsg, m.width-4) +
+			errorText(m.err, m.width) + "\n" + theme.Muted.Render("[r] retry"))
+	case len(m.rules) == 0:
+		return theme.Panel.Render(m.top() + theme.Subtle.Render("No rules found"))
 	}
 
-	if m.err != "" {
-		sb.WriteString(theme.ErrorText.Render("Error: " + m.err))
-		sb.WriteString("\n")
-		sb.WriteString(theme.Muted.Render("[r] retry"))
-		return theme.Panel.Render(sb.String())
-	}
-
-	if len(m.rules) == 0 {
-		sb.WriteString(theme.Subtle.Render("No rules found"))
-		return theme.Panel.Render(sb.String())
-	}
-
-	// Two-pane layout.
-	listView := m.table.View()
-	previewContent := ""
+	text := ""
 	if m.selectedRule != nil {
-		previewContent = theme.Emphasis.Render("YAML: "+truncStr(m.selectedRule.Name, 30)) +
+		text = theme.Emphasis.Render(truncStr(m.selectedRule.Name, m.preview.Width)) +
 			"\n\n" + theme.Code.Render(m.preview.View())
-	} else {
-		previewContent = theme.Subtle.Render("Select a rule to preview its YAML")
 	}
-
-	panes := listView + "\n\n" + previewContent
-
-	// Confirm modal if active.
+	panes := lipgloss.JoinHorizontal(lipgloss.Top, m.table.View(), rulesGap, text)
 	if m.confirmAction != rulesConfirmNone {
-		return m.confirmModal.Render(panes)
+		panes = m.confirmModal.Render(panes)
 	}
-
-	sb.WriteString(panes)
-	sb.WriteString("\n")
-
-	if m.statusMsg != "" {
-		sb.WriteString(theme.Subtle.Render(m.statusMsg) + "\n")
-	}
-
-	sb.WriteString(theme.Muted.Render("[↑↓] select  [e] edit  [t] toggle  [tab] switch pane  [r] refresh  [?] help"))
-	return sb.String()
+	return m.top() + panes + "\n" + m.bottom()
 }
 
 // Title returns the screen name.
@@ -546,11 +444,10 @@ func (m RulesModel) Title() string { return "Rules" }
 // KeyHelp returns local key bindings for the help overlay.
 // Only screen-local bindings are returned; global bindings (q, ?, ctrl+c, esc) are
 // rendered from keys/bindings.go and are NOT duplicated here.
-// Note: tab is captured locally for pane switching (deviation from global tab=cycle).
 func (m RulesModel) KeyHelp() []key.Binding {
 	return []key.Binding{
-		key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch list/preview pane (local)")),
-		key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select rule")),
+		key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "scroll the text of the rule")),
+		key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back to the list")),
 		key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit in $EDITOR")),
 		key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "toggle enabled")),
 		key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh rules")),

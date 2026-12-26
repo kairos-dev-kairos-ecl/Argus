@@ -59,8 +59,8 @@ export function QueryPage() {
     } catch (e: unknown) {
       const status = (e as { status?: number }).status
       if (status === 429) {
-        const retryHeader = (e as { retryAfter?: number }).retryAfter ?? 30
-        startCountdown(retryHeader)
+        const details = (e as { details?: { retry_after_seconds?: number } | null }).details
+        startCountdown(details?.retry_after_seconds ?? 30)
         setError('RATE LIMITED')
       } else {
         setError(e instanceof Error ? e.message : 'Query failed')

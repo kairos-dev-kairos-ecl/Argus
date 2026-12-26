@@ -70,7 +70,7 @@ make harness-llama
 python validate_signals.py
 
 # Open dashboard
-http://localhost:3000
+http://localhost:8080
 ```
 
 ---
@@ -295,7 +295,7 @@ Signals emitted for:
   [L10] Application (user messages, completion)
 
 Validate signals: python validate_signals.py
-View dashboard:   http://localhost:3000
+View dashboard:   http://localhost:8080
 ```
 
 ### Validate Signal Capture
@@ -339,7 +339,7 @@ VALIDATION SUMMARY
 
 ### View Dashboard
 
-Open browser: **http://localhost:3000**
+Open browser: **http://localhost:8080**
 
 You should see:
 - Real-time signal stream (updating live)
@@ -509,7 +509,7 @@ llama-server -m ./models/qwen-0.8b-q4_k_xl.gguf --port 8000
 
 1. ✅ **Run test harness**: `make harness-llama`
 2. ✅ **Validate signals**: `python validate_signals.py`
-3. ✅ **View dashboard**: http://localhost:3000
+3. ✅ **View dashboard**: http://localhost:8080
 4. **Customize**: Modify prompts in `qwen_llama_api.py`
 5. **Integrate**: Use SDK in your own LLM application
 6. **Deploy**: Move to production with monitoring

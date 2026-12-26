@@ -143,7 +143,6 @@ The `CSRFMiddleware` (`internal/auth/csrf.go`) constant-time compares them; mism
 
 **Excluded routes (no CSRF needed):**
 - `/api/v1/auth/refresh` — uses HttpOnly refresh cookie, explicitly excluded
-- `/api/v1/auth/mfa/challenge` — public MFA entry point
 - GET `/api/v1/auth/csrf-token` — the token fetch itself (safe method)
 
 **Applies to:** `cmd/argus/tui/auth/client.go`, the e2e validation script, any SDK or test helper that calls login/logout/MFA endpoints directly.
@@ -155,7 +154,7 @@ The `CSRFMiddleware` (`internal/auth/csrf.go`) constant-time compares them; mism
 Signal ingest uses **API key auth**, not JWT:
 - Header: `X-Argus-API-Key: <key>` (NOT `Authorization: Bearer`)
 - Required scope: `signals:write`
-- Route is in `ExcludedPaths` so JWT middleware does not apply
+- A key is for one app: signals that name another get 403
 
 ---
 
@@ -164,12 +163,18 @@ Signal ingest uses **API key auth**, not JWT:
 | Path prefix | Auth type | Notes |
 |-------------|-----------|-------|
 | `POST /v1/signals` | API key (`X-Argus-API-Key`) | `signals:write` scope required |
-| `GET /v1/signals` | None (public) | Query by `app_id`, `layer`, etc. |
+| `GET /v1/signals`, `GET /v1/schema/signals` | JWT, or API key with `signals:read` | A key in the request decides alone |
+| `GET /v1/signals/stream` | JWT | Header, or first WebSocket message `{"type":"auth","token":…}` |
 | `GET /api/v1/traces/{id}` | JWT | Returns `.spans[]` not `.signals[]` |
-| `POST /api/v1/auth/login` | CSRF double-submit | Needs cookie jar + prefetch |
+| `POST /api/v1/auth/login`, `/setup`, `/logout`, `/mfa/challenge` | CSRF double-submit | Needs cookie jar + prefetch. Setup also needs the code from the server log |
+| `POST /api/v1/auth/refresh` | Refresh cookie | No CSRF token; cross-site requests are refused |
 | `GET /api/v1/auth/csrf-token` | None | Sets cookie, returns header |
 | `GET /api/v1/api-keys` | JWT | User sees own keys |
-| `POST /api/v1/api-keys` | JWT + role (admin/analyst) | Returns full key once only |
+| `POST /api/v1/api-keys` | JWT + `api_keys:create` (admin/analyst) | Needs `app_id`. Returns full key once only |
+| `GET /health` | None | Status only; components at `GET /api/v1/health/details` (JWT) |
+| `/metrics`, `/metrics/ingest` | None, on `server.metrics.addr` | Not on the API port |
+
+Every route declares its access rule in `internal/server/router.go`; `TestRoutes_NothingIsOpenBeyondTheList` fails for one that is open and not on its list.
 
 <!-- GSD:conventions-end -->
 

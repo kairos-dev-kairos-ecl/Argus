@@ -15,135 +15,50 @@ The Argus SDK provides signal emission capabilities for Python and TypeScript/No
 
 ## Installation
 
-### Python
+Neither SDK is published yet. For Python, run your program with a clone of this repository in `PYTHONPATH`, and install `protobuf>=6.31.1` and `httpx>=0.27`. For TypeScript, see [sdk/typescript/README.md](../sdk/typescript/README.md).
 
-```bash
-pip install argus-sdk
-```
+## API key
 
-### TypeScript/Node.js
+Argus refuses signals without an API key. A key is for one app and needs the scope `signals:write`: see [getting-started.md](getting-started.md). Keep it out of the code.
 
-```bash
-npm install @argusxdr/sdk
-```
-
-## Quick Start
-
-### Python
+## Python
 
 ```python
 import asyncio
-from argus_sdk import ArgusClient, Layer, Severity, observe
+import os
 
-# Initialize client
-argus_client = ArgusClient(
-    base_url="http://localhost:8080",
-    app_id="my-app",
-    app_version="1.0.0",
-)
+from sdk import ArgusClient, Layer, Severity
 
-# Use as context manager
 async def main():
-    async with argus_client as client:
-        # Emit a signal directly
+    async with ArgusClient("http://localhost:8080", api_key=os.environ["ARGUS_API_KEY"]) as client:
         await client.emit_signal(
             layer=Layer.L5_OUTPUT_DECODING,
             category="inference.completion",
             severity=Severity.INFO,
-            context={
-                "output_tokens": 150,
-                "input_tokens": 50,
-                "finish_reason": "stop",
-            }
+            context={"input_tokens": 128, "output_tokens": 64, "finish_reason": "stop"},
+            duration_ms=320,
         )
-
-# Or use the decorator
-@observe(
-    layer=Layer.L5_OUTPUT_DECODING,
-    category="inference.generation",
-    client=argus_client,
-)
-async def generate_response(prompt: str) -> str:
-    # Your LLM inference logic
-    return "Generated response"
 
 asyncio.run(main())
 ```
 
-### TypeScript/Node.js
+In code that is not async, use `with` in place of `async with`, and `emit_nowait`, `flush_sync` and `close_sync`.
 
-```typescript
-import { ArgusClient, Layer, Severity, argusMiddleware } from '@argusxdr/sdk';
-import express from 'express';
+| Argument | Default | |
+|---|---|---|
+| `base_url` | `http://localhost:8080` | |
+| `api_key` | | Required by the server |
+| `app_id` | that of the key | If given, it must be the one of the key |
+| `environment` | `test` | |
+| `timeout` | 30 s | For an answer of the server |
+| `buffer_size` | 1000 | Signals that can wait. More are dropped |
+| `batch_size` | 100 | Signals in one request |
+| `flush_interval` | 0 s | How long to wait for a batch to fill up |
+| `close_timeout` | 5 s | How long closing may take to send the rest |
 
-const app = express();
-const client = new ArgusClient(
-  'http://localhost:8080',
-  'my-app',
-  '1.0.0'
-);
+## TypeScript
 
-await client.initialize();
-
-// Use as middleware
-app.use(argusMiddleware({ client, layer: Layer.L9_API_GATEWAY }));
-
-// Emit signals manually
-app.post('/api/inference', async (req, res) => {
-  const success = await client.emitSignal(
-    Layer.L5_OUTPUT_DECODING,
-    'inference.completion',
-    Severity.INFO,
-    {
-      output_tokens: 150,
-      input_tokens: 50,
-    }
-  );
-  res.json({ success });
-});
-
-app.listen(3000);
-```
-
-## Configuration
-
-### Python Client Configuration
-
-```python
-from argus_sdk import ArgusClient
-
-client = ArgusClient(
-    base_url="http://localhost:8080",      # Argus endpoint
-    app_id="my-app",                       # Your application ID
-    app_version="1.0.0",                   # Semantic version
-    sdk_version="0.1.0",                   # SDK version (auto)
-    environment="production",               # Environment
-    timeout=30.0,                          # HTTP timeout (seconds)
-)
-```
-
-### TypeScript/Node.js Configuration
-
-```typescript
-import { ArgusClient, ClientConfig } from '@argusxdr/sdk';
-
-const config: ClientConfig = {
-  baseUrl: 'http://localhost:8080',
-  appId: 'my-app',
-  appVersion: '1.0.0',
-  sdkVersion: '0.1.0',
-  environment: 'production',
-  timeout: 30000,  // milliseconds
-  bufferSize: 100,
-  flushInterval: 1000,  // milliseconds
-};
-
-const client = new ArgusClient(
-  config.baseUrl,
-  config.appId,
-  config.appVersion,
-);
-```
+[sdk/typescript/README.md](../sdk/typescript/README.md) describes it.
 
 ## Layers and Categories
 
@@ -189,7 +104,7 @@ const client = new ArgusClient(
 The `@observe()` decorator automatically emits signals for function execution:
 
 ```python
-from argus_sdk import observe, Layer
+from sdk import observe, Layer
 
 # Async function
 @observe(
@@ -232,7 +147,7 @@ app.use(argusMiddleware({
   client: argusClient,
   layer: Layer.L9_API_GATEWAY,
   category: 'http.request',
-  includRequestBody: true,   // Include request body in signal
+  includeRequestBody: true,   // Include request body in signal
   includeResponseBody: true, // Include response body in signal
   excludePaths: ['/health', '/metrics'],
 }));
@@ -244,74 +159,11 @@ app.use(argusMiddleware({
 - Request/response latency
 - Request/response bodies (optional)
 
-## Error Handling
+## When Argus is down
 
-### Python
+Emitting puts a signal into a buffer in memory and returns at once. A thread sends it, and tries again while the server cannot be reached or has no room. When the buffer is full, new signals are dropped. Your program does not wait and gets no exception.
 
-```python
-from argus_sdk import ArgusClient, Layer
-
-async def main():
-    try:
-        async with ArgusClient() as client:
-            # If Argus is unreachable, signals are dropped silently
-            # (fail-open behavior)
-            success = await client.emit_signal(
-                layer=Layer.L5_OUTPUT_DECODING,
-                category="inference.completion",
-            )
-            print(f"Signal emitted: {success}")
-    except Exception as e:
-        # Argus unreachable is not an exception in fail-open mode
-        print(f"Error: {e}")
-```
-
-### TypeScript
-
-```typescript
-try {
-  await client.emitSignal(
-    Layer.L5_OUTPUT_DECODING,
-    'inference.completion',
-    Severity.INFO,
-  );
-} catch (error) {
-  // Catches only client initialization errors
-  // Unreachable Argus returns false, doesn't throw
-  console.error('Client error:', error);
-}
-```
-
-## Fail-Open Behavior
-
-The SDK is designed to **fail open**: if Argus is unreachable, signals are dropped but your application continues.
-
-### Drop Counter
-
-When signals are dropped, the SDK maintains a drop counter. Periodically, the drop counter itself is emitted as a special signal:
-
-```python
-from argus_sdk import SignalBuffer
-
-buffer = SignalBuffer(max_size=100)
-
-# If buffer fills, signals are dropped
-# Drop counter is tracked
-drops = buffer.get_drop_counter()  # e.g., 5 signals dropped
-
-# Emit drop counter signal when you reconnect
-await buffer.emit_drop_counter_signal(emit_fn, ...)
-```
-
-### Configuration for Reliability
-
-```python
-# Increase buffer size for burst traffic
-buffer = SignalBuffer(max_size=1000)
-
-# Shorter flush interval for lower latency
-buffer = SignalBuffer(flush_interval_seconds=0.1)
-```
+`client.get_stats()` tells how many signals were sent and dropped. A key that does not work is logged, and the signals are lost.
 
 ## Trace Correlation
 
@@ -389,9 +241,9 @@ await client.emit_signal(
 
 ### Reduce Overhead
 
-1. **Increase emit batching:**
+1. **Larger batches:**
    ```python
-   buffer = SignalBuffer(max_size=1000, flush_interval_seconds=2.0)
+   client = ArgusClient(url, api_key=key, batch_size=500, flush_interval=1.0)
    ```
 
 2. **Use sampling:**
@@ -432,13 +284,13 @@ print(f"Signal overhead: {overhead_ms:.2f}ms")
    ```
 
 2. **Check app_id:**
-   - Verify `app_id` in your client matches what you're filtering for
+   - If you give the client an `app_id`, it must be the one of the key
    
 3. **Check category spelling:**
    - Category must be lowercase with dots (e.g., `inference.completion`)
 
 4. **Verify Argus is running:**
-   - Open dashboard: http://localhost:3000
+   - Open dashboard: http://localhost:8080
 
 ### High overhead
 
@@ -449,7 +301,7 @@ print(f"Signal overhead: {overhead_ms:.2f}ms")
 
 ### Signals being dropped
 
-1. Check drop counter via `/metrics`
+1. Look at `client.get_stats()`
 2. Increase buffer size
 3. Reduce signal emission rate
 4. Check Argus ingestion capacity
@@ -459,10 +311,9 @@ print(f"Signal overhead: {overhead_ms:.2f}ms")
 - [Reference Applications](./REFERENCE_APPS.md) - See example apps
 - [OpenTelemetry Integration](./OTEL_INTEGRATION.md) - OTEL bridge
 - [Performance Baseline](./PERFORMANCE_BASELINE.md) - Benchmark results
-- [Argus Dashboard](http://localhost:3000) - View signals
+- [Argus Dashboard](http://localhost:8080) - View signals
 
 ## Support
 
 For issues, bugs, or feature requests:
-- GitHub Issues: https://github.com/argusxdr/argus
-- Docs: https://docs.argusxdr.io
+- GitHub Issues: https://github.com/kairos-dev-kairos-ecl/Argus

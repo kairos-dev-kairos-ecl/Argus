@@ -42,7 +42,9 @@ bin/
 pipeline.test.*
 
 # Web build
-web/dist/
+# (.gitkeep stays: web/embed.go does not compile without a file in dist)
+web/dist/*
+!web/dist/.gitkeep
 web/.env.local
 
 # ─── Secrets & Credentials ────────────────────────────────────────────────────
@@ -73,6 +75,8 @@ test_harness/models/*.safetensors
 
 # ─── Node ─────────────────────────────────────────────────────────────────────
 web/node_modules/
+sdk/typescript/node_modules/
+sdk/typescript/dist/
 
 # ─── Docker ───────────────────────────────────────────────────────────────────
 .env.docker

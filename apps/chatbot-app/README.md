@@ -50,7 +50,7 @@ pip install -r requirements.txt
 ### Running
 
 ```bash
-python app.py
+ARGUS_API_KEY=argus_sk_... python app.py   # the key of this app, from the page Apps
 ```
 
 The app will be available at:
@@ -100,7 +100,7 @@ curl http://localhost:8002/health
 
 Once the app is running and you've made requests:
 
-1. Open the Argus dashboard at `http://localhost:3000`
+1. Open the Argus dashboard at `http://localhost:8080`
 2. Go to **Signal Stream**
 3. Filter by `app_id = "chatbot-app"`
 4. You should see signals from:

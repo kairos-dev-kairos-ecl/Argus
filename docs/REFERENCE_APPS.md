@@ -1,37 +1,18 @@
 # Reference Applications Guide
 
-Three production-ready reference applications demonstrating signal emission across the LLM system layers.
+Three small example applications demonstrating signal emission across the LLM system layers.
 
 ## Quick Start
 
-All three apps require Argus running on `http://localhost:8080`:
+Start Argus, and create the apps `rag-app`, `agent-app` and `chatbot-app` on the page Apps. Each gets an API key. Then start one, with its key:
 
 ```bash
-# Terminal 1: Start Argus
-cd /path/to/argus
-docker-compose up
-
-# Terminal 2: Start Argus dashboard (if not auto-started)
-cd /path/to/web
-npm start
-
-# Terminal 3: Start RAG app
 cd apps/rag-app
 pip install -r requirements.txt
-python app.py
-
-# Terminal 4: Start Agent app
-cd apps/agent-app
-pip install -r requirements.txt
-python app.py
-
-# Terminal 5: Start Chatbot app
-cd apps/chatbot-app
-pip install -r requirements.txt
-python app.py
+ARGUS_API_KEY=argus_sk_... python app.py
 ```
 
-Then open the Argus dashboard: http://localhost:3000
+Another address than `http://localhost:8080` goes into `ARGUS_URL`. The signals are in the dashboard at that address.
 
 ## 1. RAG Application
 

@@ -63,7 +63,7 @@ async def test_emit_signal_failure():
         mock_http.return_value = mock_http_instance
 
         async with ArgusClient() as client:
-            success = await client.emit_signal(
+            success = await client.emit_signal_json(
                 layer=Layer.L5_OUTPUT_DECODING,
                 category="inference.completion",
             )
@@ -182,5 +182,6 @@ async def test_signal_serialization():
                     "results_count": 5,
                 }
             )
+            assert await client.flush()  # another thread sends it
 
             assert mock_post.called

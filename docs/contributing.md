@@ -24,11 +24,11 @@ A 200-line PR with a clear problem statement gets reviewed and merged in a day. 
 
 ```bash
 # Clone
-git clone https://github.com/argusxdr/argus.git
-cd argus
+git clone https://github.com/kairos-dev-kairos-ecl/Argus.git
+cd Argus
 
 # Start dependencies
-docker compose up -d clickhouse postgres redis
+make docker-up
 
 # Build
 go build -o ./argus ./cmd/argus
@@ -37,7 +37,7 @@ go build -o ./argus ./cmd/argus
 go test ./...
 
 # Verify health
-./argus server &
+make run-api        # in another terminal
 curl http://localhost:8080/health
 ```
 
@@ -46,7 +46,7 @@ curl http://localhost:8080/health
 ```bash
 cd web
 npm install
-npm run dev     # http://localhost:3000
+npm run dev     # http://localhost:5173
 npm run build   # production build
 npm run lint    # ESLint + TypeScript check
 ```

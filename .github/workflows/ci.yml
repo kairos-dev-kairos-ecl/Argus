@@ -163,6 +163,36 @@ jobs:
           fi
           exit "$status"
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: SDKs against a real server
+        env:
+          ARGUS_TEST_POSTGRES_DSN: postgres://argus:argus-test@127.0.0.1:5432/argus?sslmode=disable
+          ARGUS_TEST_CLICKHOUSE_DSN: clickhouse://argus:argus-test@127.0.0.1:9000/default
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install pytest==9.2.0 pytest-asyncio==1.5.0 protobuf==7.37.1 httpx==0.29.0 'psycopg[binary]==3.2.9' clickhouse-driver==0.2.9
+          python sdk/tests/with_server.py python -m pytest sdk/tests/test_server.py
+          npm ci --prefix sdk/typescript
+          python sdk/tests/with_server.py npm --prefix sdk/typescript test -- tests/server.test.ts
+
+      # The dashboard in a browser, against a server that the test starts itself
+      - name: Browser test
+        working-directory: web
+        env:
+          ARGUS_TEST_POSTGRES_DSN: postgres://argus:argus-test@127.0.0.1:5432/argus?sslmode=disable
+          ARGUS_TEST_CLICKHOUSE_DSN: clickhouse://argus:argus-test@127.0.0.1:9000/default
+          ARGUS_TEST_CLICKHOUSE_QUERY_DSN: clickhouse://argus_query:argus-query-test@127.0.0.1:9000/default
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+
   web:
     name: Web
     runs-on: ubuntu-latest
@@ -194,6 +224,97 @@ jobs:
         run: npm run lint
         continue-on-error: true
 
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    # The server starts without ClickHouse and Redis, but not without this one
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: argus
+          POSTGRES_PASSWORD: argus-test
+          POSTGRES_DB: argus
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U argus -d argus"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: docker build --tag argus:ci .
+
+      - name: Run
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' argus:ci)" = 65532:65532
+          docker run -d --name argus --network host --read-only --cap-drop ALL \
+            -e ARGUS_DATABASE_POSTGRES_DSN='postgres://argus:argus-test@127.0.0.1:5432/argus?sslmode=disable' \
+            argus:ci
+
+          for _ in $(seq 1 60); do
+            health="$(docker inspect --format '{{.State.Health.Status}}' argus)"
+            if [ "$health" = healthy ]; then
+              # The page, and the script that it asks for
+              page="$(curl -fsS http://127.0.0.1:8080/)"
+              script="$(grep -o '/assets/[^"]*\.js' <<< "$page" | head -n 1)"
+              curl -fsS -o /dev/null "http://127.0.0.1:8080$script"
+              docker stop argus
+              test "$(docker inspect --format '{{.State.ExitCode}}' argus)" = 0
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "The container did not become healthy"
+          docker inspect --format '{{json .State}}' argus
+          docker logs argus
+          exit 1
+
+      - name: Install, use, restart
+        run: ARGUS_IMAGE=argus:ci sh test/smoke_test.sh
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - name: Helm chart
+        run: |
+          helm lint deployments/helm --set storage.postgres.password=test
+          helm template argus deployments/helm --set storage.postgres.password=test > /dev/null
+
+      - name: Security acceptance
+        run: |
+          ARGUS_IMAGE=argus:ci sh test/stack.sh up "$RUNNER_TEMP/acceptance" > "$RUNNER_TEMP/acceptance.env"
+          set -a; . "$RUNNER_TEMP/acceptance.env"; set +a
+          go test -tags acceptance -count=1 ./tests/acceptance
+          sh test/stack.sh down "$RUNNER_TEMP/acceptance"
+
+      - name: ClickHouse survives the costliest queries
+        run: |
+          ARGUS_IMAGE=argus:ci CLICKHOUSE_MEMORY=6g sh test/stack.sh up "$RUNNER_TEMP/stack"
+          sh test/clickhouse_memory.sh "$RUNNER_TEMP/stack"
+
+  installer-windows:
+    name: Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Windows PowerShell 5.1
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File test\install_test.ps1
+
+      - name: PowerShell 7
+        shell: cmd
+        run: pwsh -NoProfile -File test\install_test.ps1
+
   python-sdk:
     name: Python SDK
     runs-on: ubuntu-latest
@@ -211,3 +332,28 @@ jobs:
 
       - name: Test
         run: python -m pytest sdk/tests
+
+  typescript-sdk:
+    name: TypeScript SDK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+
+      - run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test

@@ -36,7 +36,7 @@ var screenNames = map[Screen]string{
 
 // Config holds startup configuration for the TUI application.
 type Config struct {
-	// BaseURL is the base URL of the Argus API server.
+	// BaseURL is the base URL of the Argus API server, without a slash at the end.
 	BaseURL string
 }
 
@@ -50,6 +50,10 @@ type AppModel struct {
 	authState  *auth.AuthState
 	authClient *auth.Client
 	apiClient  *api.Client
+	baseURL    string
+	session    int             // counts logins and logouts, see sessionMsg
+	noSession  *auth.AuthState // is authState while nobody has signed in
+	unended    bool            // signing out has begun, or failed
 
 	// Key bindings.
 	keys keys.Bindings
@@ -80,28 +84,21 @@ type AppModel struct {
 // New creates a new AppModel with the given configuration.
 // This function is safe to call in tests without spinning up a tea.Program.
 func New(cfg Config) *AppModel {
-	authState := auth.NewAuthState()
+	nobody := auth.NewAuthState()
 	authClient := auth.NewClient(cfg.BaseURL)
-	apiClient := api.NewClient(cfg.BaseURL, authState, authClient)
-
-	// Role defaults to empty until login succeeds; screens handle empty role as non-admin.
-	const defaultRole = ""
-
-	return &AppModel{
-		current:       ScreenLogin,
-		authState:     authState,
-		authClient:    authClient,
-		apiClient:     apiClient,
-		keys:          keys.New(),
-		loginScreen:   screens.NewLoginModel(authClient),
-		signalsScreen: screens.NewSignalsModel(apiClient),
-		traceScreen:   screens.NewTraceModel(apiClient),
-		alertsScreen:  screens.NewAlertsModel(apiClient),
-		rulesScreen:   screens.NewRulesModel(apiClient),
-		usersScreen:   screens.NewUsersModel(apiClient, defaultRole),
-		auditScreen:   screens.NewAuditModel(apiClient, defaultRole),
-		statusBar:     components.NewStatusBar(80), // default; updated on WindowSizeMsg
+	m := &AppModel{
+		current:     ScreenLogin,
+		authState:   nobody,
+		noSession:   nobody,
+		authClient:  authClient,
+		baseURL:     cfg.BaseURL,
+		keys:        keys.New(),
+		loginScreen: screens.NewLoginModel(authClient),
+		statusBar:   components.NewStatusBar(80), // default; updated on WindowSizeMsg
 	}
+	// Role is empty until login succeeds; screens handle that as non-admin.
+	m.newScreens(nil, "")
+	return m
 }
 
 // Init implements tea.Model. Returns the login screen's init command (cursor blink).

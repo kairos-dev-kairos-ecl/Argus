@@ -102,7 +102,7 @@ func TestUsersModel_InviteAction_Success(t *testing.T) {
 	msg := UserActionResultMsg{Action: "invite"}
 	updated, _ := m.UpdateUsers(msg)
 	assert.Equal(t, usersModeNormal, updated.mode)
-	assert.Equal(t, "Invite sent", updated.statusMsg)
+	assert.Contains(t, updated.statusMsg, "Invite created")
 }
 
 func TestUsersModel_InviteAction_Error(t *testing.T) {
@@ -147,19 +147,10 @@ func TestUsersModel_ConfirmDeactivate_OtherKeyCancels(t *testing.T) {
 	assert.Empty(t, updated.confirmUserID)
 }
 
-func TestUsersModel_DeactivateAction_RemovesUser(t *testing.T) {
-	m := NewUsersModel(nil, "admin")
-	m.loading = false
-	m.users = []api.User{
-		{ID: "u1", Email: "alice@argus.io", Role: "analyst", Status: "active"},
-		{ID: "u2", Email: "bob@argus.io", Role: "viewer", Status: "active"},
-	}
-
-	msg := UserActionResultMsg{Action: "deactivate", UserID: "u1"}
-	updated, _ := m.UpdateUsers(msg)
-	assert.Len(t, updated.users, 1)
-	assert.Equal(t, "u2", updated.users[0].ID)
-	assert.Equal(t, "User deactivated", updated.statusMsg)
+func TestWrap(t *testing.T) {
+	assert.Equal(t, "abc\ndef\ng", wrap("abcdefg", 3))
+	assert.Equal(t, "abc", wrap("abc", 3))
+	assert.Equal(t, "abc", wrap("abc", 0))
 }
 
 func TestUsersModel_View_NonAdmin_AccessDenied(t *testing.T) {
@@ -189,14 +180,6 @@ func TestUsersModel_Title(t *testing.T) {
 func TestUsersModel_KeyHelp_NonEmpty(t *testing.T) {
 	m := NewUsersModel(nil, "admin")
 	assert.NotEmpty(t, m.KeyHelp())
-}
-
-func TestRemoveUser(t *testing.T) {
-	users := []api.User{{ID: "u1"}, {ID: "u2"}, {ID: "u3"}}
-	result := removeUser(users, "u2")
-	assert.Len(t, result, 2)
-	assert.Equal(t, "u1", result[0].ID)
-	assert.Equal(t, "u3", result[1].ID)
 }
 
 // Ensure UsersModel satisfies tea.Model.

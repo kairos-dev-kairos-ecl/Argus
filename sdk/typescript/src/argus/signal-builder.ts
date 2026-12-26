@@ -2,8 +2,25 @@
  * SignalBuilder - Construct ArgusSignal messages from context
  */
 
-import { v4 as uuidv4 } from 'uuid';
-import { ArgusSignal, SignalContext, Layer } from './types';
+import { randomUUID } from 'crypto';
+import { ArgusSignal, SignalContext } from './types';
+
+let lastTime = 0n;
+
+/**
+ * The current time, which is never the same twice: Argus stores one signal for each app,
+ * layer and time, so a second one would replace the first. The clock has milliseconds
+ * only, and what is below them is random because of other processes of the app.
+ */
+export function uniqueTimestamp(): string {
+  const second = 1_000_000_000n;
+  let now = BigInt(Date.now()) * 1_000_000n + BigInt(Math.floor(Math.random() * 1_000_000));
+  // If the last time is far ahead, the clock was set back
+  if (now <= lastTime && lastTime < now + second) now = lastTime + 1n;
+  lastTime = now;
+  const date = new Date(Number(now / 1_000_000n)).toISOString();
+  return `${date.slice(0, 19)}.${(now % second).toString().padStart(9, '0')}Z`;
+}
 
 export class SignalBuilder {
   static build(
@@ -22,8 +39,8 @@ export class SignalBuilder {
     context?: SignalContext,
   ): ArgusSignal {
     const signalId = SignalBuilder.generateULID();
-    const trace = traceId || uuidv4();
-    const span = spanId || uuidv4().substring(0, 8);
+    const trace = traceId || randomUUID();
+    const span = spanId || randomUUID().substring(0, 8);
 
     const signal: ArgusSignal = {
       signal_id: signalId,
@@ -33,7 +50,7 @@ export class SignalBuilder {
       layer,
       category,
       severity,
-      timestamp: new Date().toISOString(),
+      timestamp: uniqueTimestamp(),
       duration_ms: durationMs || 0,
       source: {
         app_id: appId,
@@ -53,7 +70,7 @@ export class SignalBuilder {
 
   private static generateULID(): string {
     const timestampMs = Date.now();
-    const randomPart = uuidv4().replace(/-/g, '').substring(0, 12).toUpperCase();
+    const randomPart = randomUUID().replace(/-/g, '').substring(0, 12).toUpperCase();
     return `${timestampMs.toString().padStart(10, '0')}${randomPart}`;
   }
 }

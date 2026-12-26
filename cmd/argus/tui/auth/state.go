@@ -4,7 +4,7 @@
 //   - All token fields are private. No MarshalJSON, no MarshalYAML, no YAML tags.
 //   - Tokens are NEVER written to disk.
 //   - Tokens are NEVER logged (no zap reference with token values).
-//   - ClearOnLogout zeroes ALL fields; always called on logout and on refresh failure.
+//   - ClearOnLogout zeroes ALL fields; always called on logout and when the session has ended.
 package auth
 
 import (
@@ -13,17 +13,18 @@ import (
 )
 
 // AuthState holds JWT credentials in memory. It is mutex-protected for
-// concurrent access from the HTTP client (reads) and refresh path (writes).
+// concurrent access from the HTTP client (reads) and refresh path (writes). The
+// refresh token is not here but in the cookie jar of Client, also in memory only.
 //
 // SECURITY: This struct has no serialization methods. It must never be written
 // to disk, logged, or transmitted. ClearOnLogout() must be called on app exit.
 type AuthState struct {
-	mu           sync.RWMutex
-	accessToken  string
-	refreshToken string
-	expiresAt    time.Time
-	email        string
-	role         string
+	mu          sync.RWMutex
+	accessToken string
+	mfaToken    string // between password and code, instead of an access token
+	expiresAt   time.Time
+	email       string
+	role        string
 }
 
 // NewAuthState returns a zero-valued AuthState ready for use.
@@ -32,14 +33,35 @@ func NewAuthState() *AuthState {
 }
 
 // Set populates all fields atomically under the write lock.
-func (s *AuthState) Set(accessToken, refreshToken string, expiresAt time.Time, email, role string) {
+func (s *AuthState) Set(accessToken string, expiresAt time.Time, email, role string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.set(accessToken, expiresAt, email, role)
+}
+
+func (s *AuthState) set(accessToken string, expiresAt time.Time, email, role string) {
 	s.accessToken = accessToken
-	s.refreshToken = refreshToken
+	s.mfaToken = ""
 	s.expiresAt = expiresAt
 	s.email = email
 	s.role = role
+}
+
+// replace is Set if the access token is still old, and reports whether it was.
+func (s *AuthState) replace(old, accessToken string, expiresAt time.Time, email, role string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.accessToken != old {
+		return false
+	}
+	s.set(accessToken, expiresAt, email, role)
+	return true
+}
+
+func (s *AuthState) setMFAToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mfaToken = token
 }
 
 // Bearer returns the current access token under the read lock.
@@ -49,11 +71,11 @@ func (s *AuthState) Bearer() string {
 	return s.accessToken
 }
 
-// RefreshToken returns the current refresh token under the read lock.
-func (s *AuthState) RefreshToken() string {
+// MFAToken returns the token for Client.VerifyMFA, if Client.Login asked for a code.
+func (s *AuthState) MFAToken() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.refreshToken
+	return s.mfaToken
 }
 
 // ExpiresAt returns the token expiry time under the read lock.
@@ -83,13 +105,13 @@ func (s *AuthState) IsAuthenticated() bool {
 }
 
 // ClearOnLogout zeros every field under the write lock. This MUST be called on
-// logout, app exit, and on any refresh failure to ensure credentials do not
+// logout, app exit, and when the server ends the session, to ensure credentials do not
 // linger in memory after a session ends.
 func (s *AuthState) ClearOnLogout() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.accessToken = ""
-	s.refreshToken = ""
+	s.mfaToken = ""
 	s.expiresAt = time.Time{}
 	s.email = ""
 	s.role = ""

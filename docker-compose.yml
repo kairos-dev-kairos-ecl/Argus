@@ -1,149 +1,148 @@
-version: "3.9"
+# Argus with everything it needs. Needs Docker Engine 28 or later.
+#
+# The passwords come from a file .env next to this one. install.sh and install.ps1
+# write it (in a clone: ./install.sh --local), or copy .env.example. All settings
+# are described there.
+#
+#   docker compose up -d --wait
+#   docker compose logs argus-server | grep setup_code     # for the first admin
+#
+# The same name wherever this file is, so that moving it does not lose the data
+name: argus
+
+x-service: &service
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
 
 services:
-  # ClickHouse (signals time-series database) — START FIRST
-  clickhouse:
-    image: clickhouse/clickhouse-server:24-alpine
-    container_name: argus-clickhouse
+  argus-server:
+    <<: *service
+    # A release has the image of that release here instead: see deployments/bundle.sh
+    image: ${ARGUS_IMAGE:-argus:local}
+    build: .
     ports:
-      - "9000:9000"   # Native protocol
-      - "8123:8123"   # HTTP interface
+      - "${ARGUS_BIND:-127.0.0.1}:${ARGUS_PORT:-8080}:8080"
     environment:
-      CLICKHOUSE_DB: default
-      CLICKHOUSE_USER: default
-      CLICKHOUSE_PASSWORD: ""
-      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+      ARGUS_SERVER_PUBLIC_URL: ${ARGUS_PUBLIC_URL:-http://localhost:${ARGUS_PORT:-8080}}
+      ARGUS_SERVER_TRUSTED_PROXIES: ${ARGUS_TRUSTED_PROXIES:-}
+      ARGUS_DATABASE_POSTGRES_DSN: postgres://argus:${POSTGRES_PASSWORD:?run the installer or copy .env.example}@postgres:5432/argus?sslmode=disable
+      ARGUS_DATABASE_CLICKHOUSE_DSN: clickhouse://argus:${CLICKHOUSE_PASSWORD:?run the installer or copy .env.example}@clickhouse:9000/default
+      # The SQL page
+      ARGUS_DATABASE_CLICKHOUSE_QUERY_DSN: clickhouse://argus_query:${ARGUS_QUERY_PASSWORD:?run the installer or copy .env.example}@clickhouse:9000/default
+      ARGUS_REDIS_ADDR: redis:6379
+      ARGUS_REDIS_PASSWORD: ${REDIS_PASSWORD:?run the installer or copy .env.example}
+    volumes:
+      # The keys that sign logins and encrypt MFA secrets. Back it up
+      - argus_data:/var/lib/argus
+    read_only: true
+    networks: [default, clickhouse]
+    depends_on:
+      clickhouse: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    # The health check is in the image
+    stop_grace_period: 40s # it stores the signals that it has accepted
+
+  clickhouse:
+    <<: *service
+    # The functions that the SQL page allows were checked against 24.8. Before going
+    # to another version, run TestQueryFunctions_MatchTheServer against it
+    image: clickhouse/clickhouse-server:24.8-alpine@sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5
+    user: "101:101"
+    environment:
+      CLICKHOUSE_USER: argus
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?run the installer or copy .env.example}
+      ARGUS_QUERY_PASSWORD_SHA256: ${ARGUS_QUERY_PASSWORD_SHA256:?run the installer or copy .env.example}
+      # Gives the memory of large blocks back at once. See config.d/argus.xml
+      MALLOC_CONF: oversize_threshold:4194304
     volumes:
       - clickhouse_data:/var/lib/clickhouse
+      # One by one: the image writes files of its own next to them
+      - ./deployments/clickhouse/users.d/argus.xml:/etc/clickhouse-server/users.d/argus.xml:ro
+      - ./deployments/clickhouse/config.d/argus.xml:/etc/clickhouse-server/config.d/argus.xml:ro
+    tmpfs:
+      # What file() could read. Always empty
+      - /var/lib/clickhouse/user_files:ro,size=4k
+    # No ports: Docker cannot publish them on an internal network
+    networks: [clickhouse]
+    mem_limit: ${CLICKHOUSE_MEMORY:-6g}
+    cpus: ${CLICKHOUSE_CPUS:-2}
+    ulimits:
+      nofile: 262144
     healthcheck:
-      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
       interval: 5s
       timeout: 5s
       retries: 20
-      start_period: 15s
-    ulimits:
-      nofile:
-        soft: 262144
-        hard: 262144
-    restart: unless-stopped
-    networks:
-      - argus-network
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
+      start_period: 30s
+    stop_grace_period: 1m
 
-  # PostgreSQL (config, auth, rules)
   postgres:
-    image: postgres:16-alpine
-    container_name: argus-postgres
+    <<: *service
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    user: postgres
     environment:
       POSTGRES_USER: argus
-      POSTGRES_PASSWORD: argus
+      # Only used when the volume is still empty
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run the installer or copy .env.example}
       POSTGRES_DB: argus
-      POSTGRES_INITDB_ARGS: "-c log_statement=none"
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U argus -d argus -h 127.0.0.1"]
+      test: ["CMD", "pg_isready", "-U", "argus", "-d", "argus", "-h", "127.0.0.1"]
       interval: 5s
       timeout: 5s
       retries: 20
-      start_period: 15s
-    restart: unless-stopped
-    networks:
-      - argus-network
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
+      start_period: 30s
+    stop_grace_period: 1m
 
-  # Redis (ephemeral: trace correlation, dedup, rate limit)
+  # Rate limits, duplicate alerts, correlation. Nothing that must outlast a restart
   redis:
-    image: redis:7.2-alpine
-    container_name: argus-redis
-    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru --loglevel notice
+    <<: *service
+    image: redis:7.2-alpine@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335
+    user: redis
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?run the installer or copy .env.example}
+    # The password goes in through stdin: other users can see a command line
+    command:
+      - sh
+      - -c
+      - |
+        exec redis-server - <<EOF
+        requirepass $$REDISCLI_AUTH
+        maxmemory 512mb
+        maxmemory-policy allkeys-lru
+        save ""
+        EOF
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    read_only: true
+    tmpfs: [/data, /tmp]
+    mem_limit: 768m
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 20
       start_period: 10s
-    restart: unless-stopped
-    networks:
-      - argus-network
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  # Argus XDR server (all subsystems) — START AFTER DATABASES
-  argus-server:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: argusxdr/argus:latest
-    container_name: argus-server
-    command: ["api", "--dev"]  # Run API with integrated HTTP ingest receivers
-    ports:
-      - "5001:5001"   # gRPC
-      - "8080:8080"   # HTTP (signals, traces, metrics, API)
-    environment:
-      # Server config
-      ARGUS_SERVER_GRPC_ADDR: "0.0.0.0:5001"
-      ARGUS_SERVER_HTTP_ADDR: "0.0.0.0:8080"
-
-      # Database connections
-      ARGUS_DATABASE_POSTGRES_DSN: "postgresql://argus:argus@postgres:5432/argus?sslmode=disable"
-      ARGUS_DATABASE_CLICKHOUSE_DSN: "clickhouse:9000"
-      ARGUS_REDIS_ADDR: "redis:6379"
-
-      # Queue and batching
-      ARGUS_INGEST_QUEUE_CAPACITY: "100000"
-      ARGUS_STORAGE_BATCH_SIZE: "500"
-      ARGUS_STORAGE_BATCH_INTERVAL: "2s"
-
-      # Logging
-      ARGUS_LOGGING_DEV: "true"
-      ARGUS_LOGGING_LEVEL: "debug"
-    depends_on:
-      clickhouse:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "-s", "http://localhost:8080/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 20s
-    restart: unless-stopped
-    networks:
-      - argus-network
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
 
 volumes:
+  argus_data:
   clickhouse_data:
-    driver: local
   postgres_data:
-    driver: local
 
 networks:
-  argus-network:
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.20.0.0/16
+  # A query can make ClickHouse open connections. Here only argus-server is in reach,
+  # and with "isolated" not even this computer
+  clickhouse:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
