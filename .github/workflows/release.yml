@@ -72,14 +72,14 @@ jobs:
             arch: arm64
             runs-on: ubuntu-latest
             binary: argus-linux-arm64
-          # macOS
+          # macOS. Go needs no Mac for it, and those of GitHub can be hard to get
           - os: darwin
             arch: amd64
-            runs-on: macos-latest
+            runs-on: ubuntu-latest
             binary: argus-darwin-amd64
           - os: darwin
             arch: arm64
-            runs-on: macos-latest
+            runs-on: ubuntu-latest
             binary: argus-darwin-arm64
           # Windows
           - os: windows
