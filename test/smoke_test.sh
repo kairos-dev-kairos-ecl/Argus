@@ -35,8 +35,15 @@ has() { case $2 in *"$3"*) ok "$1" ;; *) fail "$1: no '$3' in: $2" ;; esac; } # 
 section "Compose without .env"
 mkdir "$work/bare"
 cp "$root/docker-compose.yml" "$work/bare/"
-if out=$(cd "$work/bare" && docker compose config 2>&1); then fail "it was accepted"; fi
-for name in POSTGRES_PASSWORD CLICKHOUSE_PASSWORD REDIS_PASSWORD ARGUS_QUERY_PASSWORD ARGUS_QUERY_PASSWORD_SHA256; do
+# One at a time: some versions of Compose name only the first that is missing
+required="POSTGRES_PASSWORD CLICKHOUSE_PASSWORD REDIS_PASSWORD ARGUS_QUERY_PASSWORD ARGUS_QUERY_PASSWORD_SHA256"
+for name in $required; do
+  if out=$(
+    cd "$work/bare"
+    for other in $required; do export "$other=x"; done
+    unset "$name"
+    docker compose config 2>&1
+  ); then fail "it was accepted without $name"; fi
   has "$name is required" "$out" "$name is missing a value: run the installer or copy .env.example"
 done
 
