@@ -2,6 +2,7 @@ package resilience
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"math"
 	"sync/atomic"
@@ -11,12 +12,15 @@ import (
 )
 
 type RedisRateLimiter struct {
-	client  *redis.Client
-	counter atomic.Int64 // For generating unique request IDs
+	client *redis.Client
+	// Each request needs its own name in Redis, or it replaces another and is not
+	// counted. Servers share the keys, so the counter alone is not enough.
+	id      string
+	counter atomic.Int64
 }
 
 func NewRedisRateLimiter(c *redis.Client) *RedisRateLimiter {
-	return &RedisRateLimiter{client: c}
+	return &RedisRateLimiter{client: c, id: rand.Text()}
 }
 
 // Allow returns (allowed, retryAfterSec, err).
@@ -34,8 +38,7 @@ func (r *RedisRateLimiter) Allow(ctx context.Context, key string, limit int, win
 	pipe := r.client.TxPipeline()
 	// Remove entries outside the window
 	pipe.ZRemRangeByScore(ctx, key, "-inf", fmt.Sprintf("%d", windowStartMs))
-	// Add current request (use atomic counter for guaranteed uniqueness)
-	member := fmt.Sprintf("%d-%d", nowMs, r.counter.Add(1))
+	member := fmt.Sprintf("%s-%d", r.id, r.counter.Add(1))
 	pipe.ZAdd(ctx, key, redis.Z{Score: float64(nowMs), Member: member})
 	// Get cardinality
 	countCmd := pipe.ZCard(ctx, key)

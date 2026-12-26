@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -254,4 +255,23 @@ func TestFallbackLimiter_Password(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, allowed)
 	require.NotEmpty(t, mr.Keys(), "Redis has not counted it")
+}
+
+// Two servers count at the same moment, each its nth request.
+func TestRedisRateLimiter_ServersDoNotOverwriteEachOther(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	one, two := NewRedisRateLimiter(client), NewRedisRateLimiter(client)
+
+	const each = 300
+	for range each {
+		for _, l := range []*RedisRateLimiter{one, two} {
+			_, _, err := l.Allow(context.Background(), "a", 5, time.Minute)
+			require.NoError(t, err)
+		}
+	}
+	members, err := mr.ZMembers("a")
+	require.NoError(t, err)
+	assert.Len(t, members, 2*each, "requests that were not counted")
 }
