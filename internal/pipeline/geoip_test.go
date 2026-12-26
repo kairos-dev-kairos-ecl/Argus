@@ -9,12 +9,14 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/oschwald/geoip2-golang"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	v1 "github.com/argusxdr/argus/gen/go/argus/v1"
+	"github.com/argusxdr/argus/internal/pipeline/mmdbtest"
 )
 
 // newMockGeoIPEnricher creates a GeoIPEnricher with a mock reader for testing
@@ -41,25 +43,28 @@ func createTestRedisClient(t *testing.T) *redis.Client {
 
 // TestGeoIPEnricher_ValidPublicIP tests geolocation lookup for a valid public IP
 func TestGeoIPEnricher_ValidPublicIP(t *testing.T) {
-	t.Skip("Requires actual MaxMind database file")
-
 	ctx := context.Background()
-	redisClient := createTestRedisClient(t)
+	enricher, err := NewGeoIPEnricher(mmdbtest.Write(t, "Mountain View"), createTestRedisClient(t), zap.NewNop())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = enricher.Close() })
 
-	// This test would require a real MaxMind database file.
-	// For unit testing, we use mock data instead.
-	// In production, the GeoIPEnricher.LookupIP would be tested with an actual database.
-	// For demonstration, we test the logic with a simple mock.
-
-	// Example mock setup (requires geoip2 mock or test database)
-	geodata, err := (&GeoIPEnricher{
-		reader: nil, // Would be real reader in production
-		redis:  redisClient,
-		logger: zap.NewNop(),
-	}).LookupIP(ctx, "8.8.8.8")
-
-	assert.NoError(t, err)
-	assert.NotNil(t, geodata)
+	for _, from := range []string{"the database", "the cache"} {
+		place, err := enricher.LookupIP(ctx, "8.8.8.8")
+		require.NoError(t, err, from)
+		require.NotNil(t, place, from)
+		assert.Equal(t, "US", place.GetCountry(), from)
+		assert.Equal(t, "California", place.GetRegion(), from)
+		assert.Equal(t, "Mountain View", place.GetCity(), from)
+		assert.InDelta(t, 37.5, place.GetLatitude(), 0.001, from)
+		assert.InDelta(t, -122.25, place.GetLongitude(), 0.001, from)
+	}
+	for name, counter := range map[string]prometheus.Counter{
+		"enriched": enricher.metrics.enriched, "cached": enricher.metrics.cached,
+	} {
+		var m dto.Metric
+		require.NoError(t, counter.Write(&m))
+		assert.EqualValues(t, 1, m.GetCounter().GetValue(), name)
+	}
 }
 
 // TestGeoIPEnricher_PrivateIP_10_Range tests that private IPs in 10.x.x.x range are skipped
